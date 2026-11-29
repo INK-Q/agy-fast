@@ -753,10 +753,49 @@ describe("apply_edits", () => {
     assert.equal(results.filter((result) => !result.isError).length, 1);
     const failed = results.findIndex((result) => result.isError);
     assert.match(results[failed]!.text, /Edit conflict/);
+    assert.doesNotMatch(results[failed]!.text, /changes rolled back/);
     const retry = await runApplyEdits(failed === 0 ? alpha : beta);
     assert.equal(retry.isError, false);
     assert.equal(await fs.readFile(target, "utf8"), "ALPHA\nBETA\n");
   });
+
+  for (const longDiagnostic of [false, true]) {
+    it(`reports incomplete rollback within the inline byte cap (long diagnostic: ${longDiagnostic})`, async () => {
+      const dir = await fs.mkdtemp(path.join(tmpDir, "rollback-fail-"));
+      const firstFile = path.join(await fs.realpath(dir), "first.txt");
+      await fs.writeFile(firstFile, "first orig\n");
+      await fs.writeFile(path.join(dir, "second.txt"), "second orig\n");
+      const origWriteFile = fs.writeFile;
+      fs.writeFile = (async (...args: Parameters<typeof origWriteFile>) => {
+        const p = String(args[0]);
+        if (path.basename(p).startsWith(".agy-tmp-") && String(args[1]).includes("second mod")) {
+          throw makeErrnoError("ENOSPC", "write failed");
+        }
+        if (p === firstFile) {
+          throw makeErrnoError("EIO", "restore failed" + (longDiagnostic ? "界".repeat(10000) : ""));
+        }
+        return origWriteFile(...args);
+      }) as typeof fs.writeFile;
+      try {
+        const res = await runApplyEdits({
+          cwd: dir,
+          edits: [
+            { path: "first.txt", hunks: [{ target: "first orig", replacement: "first mod" }] },
+            { path: "second.txt", hunks: [{ target: "second orig", replacement: "second mod" }] },
+          ],
+        });
+        assert.equal(res.isError, true);
+        assert.match(res.text, /rollback incomplete/);
+        assert.match(res.text, /write failed/);
+        assert.match(res.text, /first\.txt: restore failed/);
+        assert.doesNotMatch(res.text, /changes rolled back/);
+        assert.ok(Buffer.byteLength(res.text, "utf8") <= 8800);
+      } finally {
+        fs.writeFile = origWriteFile;
+      }
+      assert.equal(await fs.readFile(firstFile, "utf8"), "first mod\n");
+    });
+  }
 
   it("fails fast on non-ENOENT errors in create without overwriting or deleting existing files", async () => {
     const subDir = path.join(tmpDir, "create-non-enoent");

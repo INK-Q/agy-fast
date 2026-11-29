@@ -725,6 +725,8 @@ async function findMissingAncestorDirs(dir: string): Promise<string[]> {
   return missing;
 }
 
+// Serialize commits only within this Node/MCP process. Separate CLI processes
+// still validate snapshots but do not share this in-memory lock.
 let pendingEditCommit = Promise.resolve();
 
 async function commitPlannedWrites(plans: PlannedWrite[]): Promise<void> {
@@ -832,6 +834,7 @@ async function writePlannedFiles(plans: PlannedWrite[]): Promise<void> {
       }
     }
   } catch (err) {
+    const rollbackFailures: string[] = [];
     // Rollback all previously written files
     for (let i = written.length - 1; i >= 0; i--) {
       const item = written[i]!;
@@ -846,10 +849,12 @@ async function writePlannedFiles(plans: PlannedWrite[]): Promise<void> {
             await fs.chmod(target, item.originalMode);
           }
         } else if (!item.existed) {
-          await fs.unlink(target);
+          await fs.unlink(target).catch((unlinkErr: NodeJS.ErrnoException) => {
+            if (unlinkErr.code !== "ENOENT") throw unlinkErr;
+          });
         }
-      } catch {
-        // Best-effort rollback
+      } catch (rollbackErr) {
+        rollbackFailures.push(`${item.relPath}: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`);
       }
     }
     // Best-effort remove newly created parent directories deepest-first (rmdir never removes non-empty dirs)
@@ -860,7 +865,15 @@ async function writePlannedFiles(plans: PlannedWrite[]): Promise<void> {
         // Ignore ENOENT / ENOTEMPTY / permission errors
       }
     }
-    throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    if (rollbackFailures.length > 0) {
+      throw new Error(formatErrorBulletsWithinBytes(
+        "Write failed (rollback incomplete; inspect affected files before retrying):",
+        [`Original write error: ${message}`, ...rollbackFailures],
+        DEFAULT_INLINE_MAX_BYTES,
+      ));
+    }
+    throw new Error(`Write failed (changes rolled back): ${message}`);
   }
 }
 
@@ -2092,7 +2105,7 @@ export async function runApplyEdits(
       await commitPlannedWrites(plans);
     } catch (err) {
       return {
-        text: `Write failed (changes rolled back): ${err instanceof Error ? err.message : String(err)}`,
+        text: truncateWithByteNotice(err instanceof Error ? err.message : String(err), DEFAULT_INLINE_MAX_BYTES),
         isError: true,
       };
     }
