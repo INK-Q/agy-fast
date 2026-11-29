@@ -3323,6 +3323,7 @@ async function writePlannedFiles(plans) {
           await fs3.unlink(tmpPath);
         } catch {
         }
+        if (createdDirSet.has(target)) throw renameErr;
         written.push(plan);
         if (plan.originalSymlinkTarget) {
           try {
@@ -3367,7 +3368,10 @@ async function writePlannedFiles(plans) {
     for (let i = createdDirs.length - 1; i >= 0; i--) {
       try {
         await fs3.rmdir(createdDirs[i]);
-      } catch {
+      } catch (cleanupErr) {
+        if (cleanupErr.code !== "ENOENT") {
+          rollbackFailures.push(`${createdDirs[i]}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
+        }
       }
     }
     const message = err instanceof Error ? err.message : String(err);
