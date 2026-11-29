@@ -57,7 +57,7 @@ $__agyFastState = @{ ExitCode = 0 }
     return
   }
 
-  $subcommands = @("install", "update", "config", "uninstall", "status", "doctor", "-h", "--help")
+  $subcommands = @("install", "update", "config", "mcp", "mcp-config", "uninstall", "status", "doctor", "-h", "--help")
   $hasSubcmd = ($InputArgs.Length -gt 0) -and ($subcommands -contains $InputArgs[0])
 
   $forwardList = New-Object 'System.Collections.Generic.List[string]'
@@ -95,20 +95,42 @@ $__agyFastState = @{ ExitCode = 0 }
     }
   }
 
-  $scriptDir = if (-not [string]::IsNullOrEmpty($ScriptRoot)) { $ScriptRoot } else { (Get-Location).Path }
-  $localManifest = Join-Path $scriptDir "plugin.json"
-  $localInstaller = Join-Path $scriptDir "scripts\install.mjs"
-
-  if ((Test-Path $localManifest) -and (Test-Path $localInstaller)) {
-    Invoke-NodeInstaller -InstallerPath $localInstaller -ForwardArgs $forwardArgs -RunState $State
-    return
+  # In `irm ... | iex`, $ScriptRoot is empty. Never infer a local plugin from the
+  # current workspace in that case, and verify plugin identity before running local scripts\install.mjs.
+  if (-not [string]::IsNullOrEmpty($ScriptRoot)) {
+    $localManifest = Join-Path $ScriptRoot "plugin.json"
+    $localInstaller = Join-Path $ScriptRoot "scripts\install.mjs"
+    if ((Test-Path -LiteralPath $localManifest) -and (Test-Path -LiteralPath $localInstaller)) {
+      $isAgyFast = $false
+      try {
+        $manifestObj = Get-Content -LiteralPath $localManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -ne $manifestObj -and [string]$manifestObj.name -eq "agy-fast") {
+          $isAgyFast = $true
+        }
+      } catch {
+        $isAgyFast = $false
+      }
+      if ($isAgyFast) {
+        Invoke-NodeInstaller -InstallerPath $localInstaller -ForwardArgs $forwardArgs -RunState $State
+        return
+      }
+    }
   }
 
-  $defaultTarget = Join-Path $env:USERPROFILE ".gemini\config\plugins\agy-fast"
-  $installedInstaller = Join-Path $defaultTarget "scripts\install.mjs"
-  if ($hasSubcmd -and ($InputArgs[0] -ne "install") -and (Test-Path $installedInstaller)) {
-    Invoke-NodeInstaller -InstallerPath $installedInstaller -ForwardArgs $forwardArgs -RunState $State
-    return
+  $homeDir = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+    $env:USERPROFILE
+  } elseif (-not [string]::IsNullOrWhiteSpace($HOME)) {
+    $HOME
+  } else {
+    ""
+  }
+  if ($hasSubcmd -and ($InputArgs[0] -ne "install") -and (-not [string]::IsNullOrWhiteSpace($homeDir))) {
+    $defaultTarget = Join-Path $homeDir ".gemini\config\plugins\agy-fast"
+    $installedInstaller = Join-Path $defaultTarget "scripts\install.mjs"
+    if (Test-Path -LiteralPath $installedInstaller) {
+      Invoke-NodeInstaller -InstallerPath $installedInstaller -ForwardArgs $forwardArgs -RunState $State
+      return
+    }
   }
 
   $repoUrl = if ($env:AGY_FAST_REPO) { $env:AGY_FAST_REPO } else { $defaultRepo }

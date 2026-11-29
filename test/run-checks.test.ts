@@ -1111,4 +1111,50 @@ describe("run_checks", () => {
       resetWindowsShellCache();
     }
   });
+
+  it("appends a compact-mode tip when outputMode='full' truncates while passing commands emit stdout", async () => {
+    const nodeBin = JSON.stringify(process.execPath);
+    const prevSpill = process.env.AGY_FAST_SPILL;
+    process.env.AGY_FAST_SPILL = "off";
+    try {
+      const res = await runChecks({
+        outputMode: "full",
+        maxChars: 900,
+        commands: [
+          {
+            name: "verbose-pass",
+            command: `${nodeBin} -e "for (let i = 0; i < 80; i++) console.log('PASS_LOG_LINE_' + i + '_' + 'x'.repeat(20))"`,
+          },
+          {
+            name: "short-fail",
+            command: `${nodeBin} -e "console.error('REAL_FAILURE_CAUSE'); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.equal(res.isError, false);
+      assert.ok(res.text.length <= 900, `Expected <= 900 chars, got ${res.text.length}`);
+      assert.match(res.text, /Tip: omit outputMode \(defaults to "compact"\)/);
+
+      // Passing command emitting only ANSI escape codes (normalized to "(no output)") must NOT trigger fullModeTip
+      const ansiOnlyRes = await runChecks({
+        outputMode: "full",
+        maxChars: 900,
+        commands: [
+          {
+            name: "ansi-only-pass",
+            command: `${nodeBin} -e "process.stdout.write('\\x1b[2K\\r\\x1b[0m')"`,
+          },
+          {
+            name: "verbose-fail",
+            command: `${nodeBin} -e "for (let i = 0; i < 80; i++) console.error('FAIL_LOG_LINE_' + i + '_' + 'y'.repeat(20)); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.equal(ansiOnlyRes.isError, false);
+      assert.doesNotMatch(ansiOnlyRes.text, /Tip: omit outputMode/);
+    } finally {
+      if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
+      else process.env.AGY_FAST_SPILL = prevSpill;
+    }
+  });
 });

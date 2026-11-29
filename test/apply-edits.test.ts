@@ -3,7 +3,12 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { isGitInternalPath, runApplyEdits, type FileEdit } from "../src/tools/apply-edits.js";
+import {
+  isGitInternalPath,
+  isPathWithinDir,
+  runApplyEdits,
+  type FileEdit,
+} from "../src/tools/apply-edits.js";
 
 describe("apply_edits", () => {
   let tmpDir: string;
@@ -83,8 +88,121 @@ describe("apply_edits", () => {
 
     assert.equal(res.isError, true);
     assert.match(res.text, /0 files modified/);
+    assert.match(res.text, /Retry the full corrected batch/);
+    assert.match(res.text, /Re-read the file and copy the exact current target/);
     assert.equal(await fs.readFile(goodFile, "utf8"), "original good\n");
     assert.equal(await fs.readFile(badFile, "utf8"), "original bad\n");
+  });
+
+  it("identifies misgrouped hunks by path and real file length, then accepts the corrected batch", async () => {
+    const short = path.join(tmpDir, "short.txt");
+    const other = path.join(tmpDir, "other.txt");
+    await fs.writeFile(short, "TODO\n", "utf8");
+    await fs.writeFile(other, "other header\nTODO\nkeep\n", "utf8");
+
+    const res = await runApplyEdits({
+      cwd: tmpDir,
+      bestEffort: true,
+      edits: [{
+        path: "short.txt",
+        hunks: [
+          { target: "TODO", replacement: "done in other", startLine: 1255, endLine: 1259 },
+          { target: "other header", replacement: "updated header", startLine: 2 },
+          { target: "TODO\n", replacement: "done in short\n" },
+        ],
+      }],
+    });
+
+    assert.equal(res.isError, true);
+    // Hunk #1: target also exists in short.txt, so drift detection wins over
+    // the length error and suggests the exact corrected bounds.
+    assert.match(res.text, /short\.txt hunk #1: target text not found within lines 1255-1259\. Exact match found outside range at L1/);
+    assert.match(res.text, /use startLine: 1, endLine: 1 or omit both bounds/i);
+    assert.match(res.text, /short\.txt hunk #2: startLine 2 exceeds file length \(1 line\)/);
+    assert.match(res.text, /check 'path' and refresh the line bounds/i);
+    assert.match(res.text, /Retry the full corrected batch/);
+    assert.doesNotMatch(res.text, /Nearby lines/);
+    assert.equal(await fs.readFile(short, "utf8"), "TODO\n");
+
+    const retry = await runApplyEdits({
+      cwd: tmpDir,
+      bestEffort: true,
+      edits: [
+        {
+          path: "other.txt",
+          hunks: [
+            { target: "TODO", replacement: "done in other" },
+            { target: "other header", replacement: "updated header" },
+          ],
+        },
+        { path: "short.txt", hunks: [{ target: "TODO\n", replacement: "done in short\n" }] },
+      ],
+    });
+    assert.equal(retry.isError, false);
+    assert.equal(await fs.readFile(short, "utf8"), "done in short\n");
+    assert.equal(await fs.readFile(other, "utf8"), "updated header\ndone in other\nkeep\n");
+  });
+
+  it("reports a reversed line range even when the start is past the end of the file", async () => {
+    const file = path.join(tmpDir, "reversed.txt");
+    await fs.writeFile(file, "alpha\n", "utf8");
+
+    const res = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{
+        path: "reversed.txt",
+        hunks: [{ target: "alpha", replacement: "beta", startLine: 20, endLine: 1 }],
+      }],
+    });
+    assert.equal(res.isError, true);
+    assert.match(res.text, /reversed\.txt hunk #1: Invalid line range: startLine \(20\) > endLine \(1\)/);
+    assert.equal(await fs.readFile(file, "utf8"), "alpha\n");
+  });
+
+  it("keeps drift detection when startLine passed EOF after the file shrank", async () => {
+    const file = path.join(tmpDir, "shrunk.ts");
+    const lines = Array.from({ length: 90 }, (_, i) => `line ${i + 1}`);
+    await fs.writeFile(file, `${lines.join("\n")}\ntarget marker\n`, "utf8");
+
+    const res = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{
+        path: "shrunk.ts",
+        hunks: [{ target: "target marker", replacement: "replaced marker", startLine: 150 }],
+      }],
+    });
+    assert.equal(res.isError, true);
+    assert.match(res.text, /Exact match found outside range at L91/);
+    assert.match(res.text, /use startLine: 91, endLine: 91 or omit both bounds/i);
+    assert.doesNotMatch(res.text, /exceeds file length/);
+    assert.equal(await fs.readFile(file, "utf8"), `${lines.join("\n")}\ntarget marker\n`);
+  });
+
+  it("does not misreport a 0-byte file's line count", async () => {
+    const file = path.join(tmpDir, "empty.txt");
+    await fs.writeFile(file, "", "utf8");
+
+    const inBounds = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{
+        path: "empty.txt",
+        hunks: [{ target: "anything", replacement: "x", startLine: 1 }],
+      }],
+    });
+    assert.equal(inBounds.isError, true);
+    assert.match(inBounds.text, /empty\.txt hunk #1: target text not found/);
+    assert.doesNotMatch(inBounds.text, /exceeds file length/);
+
+    const outOfBounds = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{
+        path: "empty.txt",
+        hunks: [{ target: "anything", replacement: "x", startLine: 2 }],
+      }],
+    });
+    assert.equal(outOfBounds.isError, true);
+    assert.match(outOfBounds.text, /empty\.txt hunk #1: startLine 2 exceeds file length \(1 line\)/);
+    assert.equal(await fs.readFile(file, "utf8"), "");
   });
 
   it("uses startLine/endLine to disambiguate duplicate text and rejects ambiguous matches", async () => {
@@ -400,6 +518,7 @@ describe("apply_edits", () => {
         {
           path: "be-miss.java",
           hunks: [
+            { target: "class ShopIncome", replacement: "class ShopIncomeUpdated" },
             {
               target: '    return switch (source) {\n      case "ERP" -> "WRONG";\n    };',
               replacement: "    return source;",
@@ -410,12 +529,30 @@ describe("apply_edits", () => {
     });
     assert.equal(partial.isError, true);
     assert.match(partial.text, /Partial edit applied \(1\/2 file\(s\) written; 1 file\(s\) failed/);
+    assert.match(partial.text, /retry all intended edits for these failed files/);
     assert.match(partial.text, /be-ok\.java: updated/);
     assert.match(partial.text, /Closest match near line 3/);
     assert.match(partial.text, /Verify skipped/);
     assert.doesNotMatch(partial.text, /SHOULD_NOT_RUN/);
     assert.equal(await fs.readFile(okFile, "utf8"), "public class Ok {\n  int value = 2;\n}\n");
     assert.match(await fs.readFile(missFile, "utf8"), /case "ERP" -> "实付"/);
+    assert.doesNotMatch(await fs.readFile(missFile, "utf8"), /class ShopIncomeUpdated/);
+
+    const retry = await runApplyEdits({
+      cwd: tmpDir,
+      bestEffort: true,
+      edits: [{
+        path: "be-miss.java",
+        hunks: [
+          { target: "class ShopIncome", replacement: "class ShopIncomeUpdated" },
+          { target: 'case "ERP" -> "实付"', replacement: 'case "ERP" -> "已支付"' },
+        ],
+      }],
+    });
+    assert.equal(retry.isError, false);
+    const retriedContent = await fs.readFile(missFile, "utf8");
+    assert.match(retriedContent, /class ShopIncomeUpdated/);
+    assert.match(retriedContent, /case "ERP" -> "已支付"/);
   });
 
   it("detects line-drifted exact matches, bounds wide-range failure snippets, and filters Spring/Pino verify noise", async () => {
@@ -438,7 +575,7 @@ describe("apply_edits", () => {
           hunks: [
             {
               startLine: 1,
-              endLine: 40,
+              endLine: 30,
               target: "function targetBlock() {\n  const answer = 42;",
               replacement: "function targetBlock() {\n  const answer = 99;",
             },
@@ -448,6 +585,7 @@ describe("apply_edits", () => {
     });
     assert.equal(driftRes.isError, true);
     assert.match(driftRes.text, /Exact match found outside range at L86-L87/);
+    assert.match(driftRes.text, /use startLine: 86, endLine: 87 or omit both bounds/i);
 
     // 2. Wide range (>26 lines) mismatch uses closest-region snippet instead of dumping 85 lines
     const wideRes = await runApplyEdits({
@@ -517,6 +655,7 @@ describe("apply_edits", () => {
     assert.match(boolRes.text, /edits\[0\]: received boolean \(false\)/);
     assert.match(boolRes.text, /edits\[1\]: received boolean \(true\)/);
     assert.match(boolRes.text, /Do NOT retry the same apply_edits payload/);
+    assert.match(boolRes.text, /Use apply_edits again for the next batch/);
     assert.match(boolRes.text, /edit_file/);
 
     const nullRes = await runApplyEdits({
@@ -903,7 +1042,9 @@ describe("apply_edits", () => {
         return origRename(...args);
       }) as typeof fs.rename;
       fs.writeFile = (async (...args: Parameters<typeof origWriteFile>) => {
-        if (String(args[0]) === failTarget) throw makeErrnoError("EIO", "EIO");
+        if (String(args[0]) === failTarget && String(args[1]).includes("mod")) {
+          throw makeErrnoError("EIO", "EIO");
+        }
         return origWriteFile(...args);
       }) as typeof fs.writeFile;
       try {
@@ -922,6 +1063,7 @@ describe("apply_edits", () => {
       }
       assert.equal((await fs.lstat(danglingLink)).isSymbolicLink(), true);
       assert.equal(await fs.readlink(danglingLink), "missing-target.txt");
+      assert.equal(await fs.readFile(failTarget, "utf8"), "orig\n");
     }
 
     // 2. Symlinked parent directory deduplication for new files
@@ -1062,6 +1204,8 @@ describe("apply_edits", () => {
       "const blockA = 1;", // L20
       "const blockB = 2;", // L21
       "const blockC = 3;", // L22
+      ...Array.from({ length: 40 }, (_, i) => `const farPad_${i + 1} = ${i + 1};`),
+      "const far_single_1 = 1;", // L63 (distance 58 > 50 from L1-L5)
     ];
     await fs.writeFile(rangeFile, lines.join("\n") + "\n", "utf8");
 
@@ -1106,7 +1250,7 @@ describe("apply_edits", () => {
     assert.match(multiWithNl.text, /Exact match found outside range at L10-L12, L20-L22 —/);
     assert.doesNotMatch(multiWithNl.text, /L10-L13/);
 
-    // 3. Single-line target WITHOUT trailing newline -> L10 (NOT L10-L10)
+    // 3. Single-line target WITHOUT trailing newline beyond drift window -> L63 (NOT L63-L63)
     const singleNoNl = await runApplyEdits({
       cwd: tmpDir,
       edits: [
@@ -1116,18 +1260,18 @@ describe("apply_edits", () => {
             {
               startLine: 1,
               endLine: 5,
-              target: "const mid_1 = 1;",
-              replacement: "const mid_1 = 99;",
+              target: "const far_single_1 = 1;",
+              replacement: "const far_single_1 = 99;",
             },
           ],
         },
       ],
     });
     assert.equal(singleNoNl.isError, true);
-    assert.match(singleNoNl.text, /Exact match found outside range at L13 —/);
-    assert.doesNotMatch(singleNoNl.text, /L13-L13/);
+    assert.match(singleNoNl.text, /Exact match found outside range at L63 —/);
+    assert.doesNotMatch(singleNoNl.text, /L63-L63/);
 
-    // 4. Single-line target WITH trailing newline -> L13 (NOT L13-L14)
+    // 4. Single-line target WITH trailing newline beyond drift window -> L63 (NOT L63-L64)
     const singleWithNl = await runApplyEdits({
       cwd: tmpDir,
       edits: [
@@ -1137,16 +1281,16 @@ describe("apply_edits", () => {
             {
               startLine: 1,
               endLine: 5,
-              target: "const mid_1 = 1;\n",
-              replacement: "const mid_1 = 99;\n",
+              target: "const far_single_1 = 1;\n",
+              replacement: "const far_single_1 = 99;\n",
             },
           ],
         },
       ],
     });
     assert.equal(singleWithNl.isError, true);
-    assert.match(singleWithNl.text, /Exact match found outside range at L13 —/);
-    assert.doesNotMatch(singleWithNl.text, /L13-L14/);
+    assert.match(singleWithNl.text, /Exact match found outside range at L63 —/);
+    assert.doesNotMatch(singleWithNl.text, /L63-L64/);
 
     // 5. Ambiguous multi-line match without startLine/endLine reports full ranges
     const ambigMulti = await runApplyEdits({
@@ -1191,7 +1335,7 @@ describe("apply_edits", () => {
     const failRel = `${longSegment}/failing_target_component.ts`;
     const failAbs = path.join(batchDir, failRel);
     const failLines = [
-      ...Array.from({ length: 30 }, (_, i) => `const header_${i + 1} = ${i + 1};`),
+      ...Array.from({ length: 65 }, (_, i) => `const header_${i + 1} = ${i + 1};`),
       "export function criticalWidget() {",
       "  const mode = 'production';",
       "  return mode;",
@@ -1223,13 +1367,13 @@ describe("apply_edits", () => {
       `Expected <= 8800 bytes, got ${Buffer.byteLength(res.text, "utf8")}`,
     );
     assert.match(res.text, /Partial edit applied \(48\/49 file\(s\) written; 1 file\(s\) failed/);
-    assert.match(res.text, /Failed \(retry ONLY these failed file\(s\); do NOT re-send applied files\):/);
-    assert.match(res.text, /Exact match found outside range at L31-L34/);
+    assert.match(res.text, /Failed \(retry all intended edits for these failed files; skip applied files\):/);
+    assert.match(res.text, /Exact match found outside range at L66-L69/);
     assert.match(res.text, /\.\.\. \(\+\d+ more applied file\(s\) omitted; total 48 written\)/);
     assert.match(res.text, /Verify skipped/);
     assert.doesNotMatch(res.text, /SHOULD_NOT_RUN/);
 
-    const failedIdx = res.text.indexOf("Failed (retry ONLY these failed file(s)");
+    const failedIdx = res.text.indexOf("Failed (retry all intended edits");
     const appliedIdx = res.text.indexOf("\nApplied:");
     assert.ok(failedIdx > 0, "Expected Failed section");
     assert.ok(appliedIdx > failedIdx, `Expected Failed (${failedIdx}) before Applied (${appliedIdx})`);
@@ -2481,6 +2625,329 @@ describe("apply_edits", () => {
       assert.match(badDiffFlag.text, /\nExample: \{"edits":/);
     } finally {
       await fs.rm(diffDir, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-recovers globally unique small line-range drifts (<=50 lines) while rejecting ambiguous, replaceAll, far (>50 lines), and overlapping drifts", async () => {
+    const driftDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-auto-drift-"));
+    try {
+      const f = path.join(driftDir, "service.ts");
+      const lines = [
+        ...Array.from({ length: 12 }, (_, i) => `const header_${i + 1} = ${i + 1};`),
+        "export function alpha() {", // L13
+        "  return 'alpha_v1';", // L14
+        "}", // L15
+        ...Array.from({ length: 10 }, (_, i) => `const gap_${i + 1} = ${i + 1};`),
+        "const dup = 'same';", // L26
+        "const dup = 'same';", // L27
+        ...Array.from({ length: 20 }, (_, i) => `const mid_${i + 1} = ${i + 1};`),
+        "export function beta() {", // L48
+        "  return 'beta_v1';", // L49
+        "}", // L50
+        ...Array.from({ length: 50 }, (_, i) => `const tail_${i + 1} = ${i + 1};`),
+        "export function farAway() {", // L101
+        "  return 'far_v1';", // L102
+        "}", // L103
+      ];
+      await fs.writeFile(f, lines.join("\n") + "\n", "utf8");
+
+      // 1. Unique match with boundary overlap (0-line drift) + 38-line drift (<=50) auto-recover cleanly with diff
+      const okRes = await runApplyEdits({
+        cwd: driftDir,
+        diff: true,
+        edits: [
+          {
+            path: "service.ts",
+            hunks: [
+              {
+                startLine: 13,
+                endLine: 14, // target ends at L15 -> 0-line boundary overlap
+                target: "export function alpha() {\n  return 'alpha_v1';\n}",
+                replacement: "export function alpha() {\n  return 'alpha_v2';\n}",
+              },
+              {
+                startLine: 5,
+                endLine: 10, // target is at L48-L50 -> 38-line drift <= 50
+                target: "export function beta() {\n  return 'beta_v1';\n}",
+                replacement: "export function beta() {\n  return 'beta_v2';\n}",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(okRes.isError, false, okRes.text);
+      assert.match(okRes.text, /auto-shifted L13-14->L13-L15, L5-10->L48-L50/);
+      assert.match(okRes.text, /-  return 'beta_v1';\n\+  return 'beta_v2';/);
+      const updated = await fs.readFile(f, "utf8");
+      assert.match(updated, /return 'alpha_v2';/);
+      assert.match(updated, /return 'beta_v2';/);
+
+      // 2. Ambiguous match outside window (2 occurrences) must NOT auto-recover
+      const ambigRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "service.ts",
+            hunks: [
+              { startLine: 1, endLine: 10, target: "const dup = 'same';", replacement: "const dup = 'x';" },
+            ],
+          },
+        ],
+      });
+      assert.equal(ambigRes.isError, true);
+      assert.match(ambigRes.text, /Exact match found outside range at L26, L27/);
+
+      // 3. replaceAll: true must NOT auto-recover outside the requested line window
+      const replaceAllRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "service.ts",
+            hunks: [
+              {
+                startLine: 1,
+                endLine: 10,
+                replaceAll: true,
+                target: "return 'alpha_v2';",
+                replacement: "return 'alpha_v3';",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(replaceAllRes.isError, true);
+      assert.match(replaceAllRes.text, /Exact match found outside range at L14/);
+
+      // 4. Unique match farther than 50 lines (L101 vs L1-L40 = 61 lines) must NOT auto-recover
+      const farRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "service.ts",
+            hunks: [
+              {
+                startLine: 1,
+                endLine: 40,
+                target: "export function farAway() {\n  return 'far_v1';\n}",
+                replacement: "export function farAway() {\n  return 'far_v2';\n}",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(farRes.isError, true);
+      assert.match(farRes.text, /Exact match found outside range at L101-L103/);
+
+      // 5. Two hunks whose recovered spans overlap must still fail overlap validation
+      const overlapRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "service.ts",
+            hunks: [
+              { startLine: 1, endLine: 5, target: "export function alpha() {\n  return 'alpha_v2';\n}", replacement: "x" },
+              { startLine: 6, endLine: 10, target: "  return 'alpha_v2';", replacement: "y" },
+            ],
+          },
+        ],
+      });
+      assert.equal(overlapRes.isError, true);
+      assert.match(overlapRes.text, /overlap near line/);
+
+      // 6. Inverted line range (startLine > endLine) MUST be rejected even when startLine > totalLines
+      const shortFile = path.join(driftDir, "short.ts");
+      await fs.writeFile(shortFile, "const s1 = 1;\nconst s2 = 2;\nconst s3 = 3;\n", "utf8");
+      const invertedRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "short.ts",
+            hunks: [{ startLine: 50, endLine: 40, target: "const s2 = 2;", replacement: "const s2 = 99;" }],
+          },
+        ],
+      });
+      assert.equal(invertedRes.isError, true);
+      assert.match(invertedRes.text, /Invalid line range: startLine \(50\) > endLine \(40\)/);
+      assert.equal(await fs.readFile(shortFile, "utf8"), "const s1 = 1;\nconst s2 = 2;\nconst s3 = 3;\n");
+
+      // 7. Omitted endLine with startLine > totalLines recovers cleanly with non-inverted L30+ label
+      const openEndedRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "short.ts",
+            hunks: [{ startLine: 30, target: "const s2 = 2;", replacement: "const s2 = 22;" }],
+          },
+        ],
+      });
+      assert.equal(openEndedRes.isError, false, openEndedRes.text);
+      assert.match(openEndedRes.text, /auto-shifted L30\+->L2/);
+      assert.equal(await fs.readFile(shortFile, "utf8"), "const s1 = 1;\nconst s2 = 22;\nconst s3 = 3;\n");
+
+      // 8. Exact 50 vs 51 line boundary check (match at L101-L103: endLine=51 -> drift=50 OK; endLine=50 -> drift=51 rejected)
+      const boundary51Res = await runApplyEdits({
+        cwd: driftDir,
+        dryRun: true,
+        edits: [
+          {
+            path: "service.ts",
+            hunks: [
+              {
+                startLine: 1,
+                endLine: 50,
+                target: "export function farAway() {\n  return 'far_v1';\n}",
+                replacement: "export function farAway() {\n  return 'far_v2';\n}",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(boundary51Res.isError, true);
+      assert.match(boundary51Res.text, /Exact match found outside range at L101-L103/);
+
+      const boundary50Res = await runApplyEdits({
+        cwd: driftDir,
+        dryRun: true,
+        edits: [
+          {
+            path: "service.ts",
+            hunks: [
+              {
+                startLine: 1,
+                endLine: 51,
+                target: "export function farAway() {\n  return 'far_v1';\n}",
+                replacement: "export function farAway() {\n  return 'far_v2';\n}",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(boundary50Res.isError, false, boundary50Res.text);
+      assert.match(boundary50Res.text, /auto-shifted L1-51->L101-L103/);
+    } finally {
+      await fs.rm(driftDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces workspace cwd write boundary by default and allows opt-out via AGY_FAST_ALLOW_OUTSIDE_CWD=1", async () => {
+    // 1. Unit checks for POSIX & Windows path containment (including '..hidden' and drive boundaries)
+    assert.equal(isPathWithinDir("/repo/src/a.ts", "/repo", "linux"), true);
+    assert.equal(isPathWithinDir("/repo/..hidden", "/repo", "linux"), true);
+    assert.equal(isPathWithinDir("/repo", "/repo", "linux"), true);
+    assert.equal(isPathWithinDir("/repo-other/a.ts", "/repo", "linux"), false);
+    assert.equal(isPathWithinDir("/etc/passwd", "/repo", "linux"), false);
+    assert.equal(isPathWithinDir("C:\\Repo\\src\\a.ts", "c:\\repo", "win32"), true);
+    assert.equal(isPathWithinDir("C:\\Repo\\..hidden", "c:\\repo", "win32"), true);
+    assert.equal(isPathWithinDir("C:\\Repo-Other\\a.ts", "c:\\repo", "win32"), false);
+    assert.equal(isPathWithinDir("D:\\Repo\\a.ts", "C:\\Repo", "win32"), false);
+
+    const parentTmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-boundary-"));
+    const workspaceDir = path.join(parentTmp, "workspace");
+    const outsideDir = path.join(parentTmp, "outside");
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    const insideFile = path.join(workspaceDir, "inside.ts");
+    const outsideFile = path.join(outsideDir, "secret.txt");
+    await fs.writeFile(insideFile, "export const v = 1;\n", "utf8");
+    await fs.writeFile(outsideFile, "untouched\n", "utf8");
+
+    const prevAllow = process.env.AGY_FAST_ALLOW_OUTSIDE_CWD;
+    delete process.env.AGY_FAST_ALLOW_OUTSIDE_CWD;
+    try {
+      // 2. Relative '../' escape is rejected with 0 files modified (even under bestEffort: true)
+      const relEscape = await runApplyEdits({
+        cwd: workspaceDir,
+        bestEffort: true,
+        edits: [
+          { path: "inside.ts", hunks: [{ target: "v = 1;", replacement: "v = 2;" }] },
+          { path: "../outside/secret.txt", hunks: [{ target: "untouched", replacement: "pwned" }] },
+        ],
+      });
+      assert.equal(relEscape.isError, true);
+      assert.match(relEscape.text, /refusing to write outside workspace cwd/);
+      assert.equal(await fs.readFile(insideFile, "utf8"), "export const v = 1;\n");
+      assert.equal(await fs.readFile(outsideFile, "utf8"), "untouched\n");
+
+      // 3. Explicit absolute path outside cwd is also rejected
+      const absEscape = await runApplyEdits({
+        cwd: workspaceDir,
+        edits: [{ path: outsideFile, hunks: [{ target: "untouched", replacement: "pwned" }] }],
+      });
+      assert.equal(absEscape.isError, true);
+      assert.match(absEscape.text, /refusing to write outside workspace cwd/);
+      assert.equal(await fs.readFile(outsideFile, "utf8"), "untouched\n");
+
+      // 4. verify.cwd escaping cwd is rejected before touching disk
+      const verifyEscape = await runApplyEdits({
+        cwd: workspaceDir,
+        verify: { command: "echo hi", cwd: "../outside" },
+        edits: [{ path: "inside.ts", hunks: [{ target: "v = 1;", replacement: "v = 2;" }] }],
+      });
+      assert.equal(verifyEscape.isError, true);
+      assert.match(verifyEscape.text, /'verify\.cwd' escapes workspace cwd/);
+      assert.equal(await fs.readFile(insideFile, "utf8"), "export const v = 1;\n");
+
+      // 5. Symlink escape (file symlink & dir symlink pointing outside cwd) is rejected
+      const fileLink = path.join(workspaceDir, "escape-file.txt");
+      const dirLink = path.join(workspaceDir, "escape-dir");
+      let fileSymCreated = false;
+      let dirSymCreated = false;
+      try {
+        await fs.symlink(outsideFile, fileLink);
+        fileSymCreated = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (process.platform !== "win32" || (code !== "EPERM" && code !== "ENOTSUP")) throw err;
+      }
+      try {
+        await fs.symlink(outsideDir, dirLink, process.platform === "win32" ? "junction" : "dir");
+        dirSymCreated = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (process.platform !== "win32" || (code !== "EPERM" && code !== "ENOTSUP")) throw err;
+      }
+      if (fileSymCreated) {
+        const symFileRes = await runApplyEdits({
+          cwd: workspaceDir,
+          edits: [{ path: "escape-file.txt", hunks: [{ target: "untouched", replacement: "pwned" }] }],
+        });
+        assert.equal(symFileRes.isError, true);
+        assert.match(symFileRes.text, /refusing to write outside workspace cwd/);
+        assert.equal(await fs.readFile(outsideFile, "utf8"), "untouched\n");
+      }
+      if (dirSymCreated) {
+        const symDirRes = await runApplyEdits({
+          cwd: workspaceDir,
+          edits: [{ path: "escape-dir/new-file.txt", create: "pwned\n" }],
+        });
+        assert.equal(symDirRes.isError, true);
+        assert.match(symDirRes.text, /refusing to write outside workspace cwd/);
+        await assert.rejects(() => fs.stat(path.join(outsideDir, "new-file.txt")));
+      }
+
+      // 6. Files named '..hidden' inside cwd are allowed
+      const dotDotFile = await runApplyEdits({
+        cwd: workspaceDir,
+        edits: [{ path: "..hidden", create: "ok\n" }],
+      });
+      assert.equal(dotDotFile.isError, false, dotDotFile.text);
+      assert.equal(await fs.readFile(path.join(workspaceDir, "..hidden"), "utf8"), "ok\n");
+
+      // 7. Explicit AGY_FAST_ALLOW_OUTSIDE_CWD=1 permits intentional cross-workspace writes
+      process.env.AGY_FAST_ALLOW_OUTSIDE_CWD = "1";
+      const allowedRes = await runApplyEdits({
+        cwd: workspaceDir,
+        edits: [{ path: "../outside/secret.txt", hunks: [{ target: "untouched", replacement: "allowed" }] }],
+      });
+      assert.equal(allowedRes.isError, false, allowedRes.text);
+      assert.equal(await fs.readFile(outsideFile, "utf8"), "allowed\n");
+    } finally {
+      if (prevAllow === undefined) {
+        delete process.env.AGY_FAST_ALLOW_OUTSIDE_CWD;
+      } else {
+        process.env.AGY_FAST_ALLOW_OUTSIDE_CWD = prevAllow;
+      }
+      await fs.rm(parentTmp, { recursive: true, force: true });
     }
   });
 });

@@ -18,6 +18,7 @@ import {
   parseTranscriptJsonl,
   parseTranscriptJsonlFile,
   type SkippedTranscriptFile,
+  type TranscriptStep,
 } from "../src/benchmark-core.js";
 
 const BENCHMARK_CLI = path.resolve(process.cwd(), "dist", "benchmark.mjs");
@@ -2635,5 +2636,156 @@ describe("benchmark analyzer & CLI", () => {
     );
     assert.equal(out.sessions, 4);
     assert.equal(out.totalOutputTokens, 100);
+  });
+
+  it("excludes leading update_focus/update_steps from inflating streamWaitSec and tracks >=300k context, long SSE, network disconnects, and --query/--paths CLI ops", () => {
+    const session: TranscriptStep[] = [
+      // Turn 1: update_focus (+5s) + single huge apply_edits (+95s), nextPlanner (+100s) -> llmSec=95s, streamWaitSec=0s, toolExec=5s, longSse60s=1
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-27T01:00:00Z",
+        input_tokens: 10_000,
+        cache_read_tokens: 310_000, // 320k >= 300k
+        output_tokens: 8_000,
+        tool_calls: [
+          { id: "c1", name: "update_focus", args: { focus: "Editing" } },
+          {
+            id: "c2",
+            name: "mcp_agy-fast_fast_apply_edits",
+            args: { edits: [{ path: "a.ts", hunks: [{ target: "a", replacement: "b" }] }] },
+          },
+        ],
+      },
+      { type: "GENERIC", tool_call_id: "c1", created_at: "2026-11-27T01:00:05Z", content: "ok" },
+      { type: "GENERIC", tool_call_id: "c2", created_at: "2026-11-27T01:01:35Z", content: "Applied edits to 1 file(s):" },
+      // Turn 2: update_focus (+3s) + 2 edit_file (+10s, +135s), nextPlanner (+140s) -> llmSec=10s, streamWaitSec=125s, toolExec=5s, longSse60s=+1, longSse120s=1
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-27T01:01:40Z",
+        input_tokens: 5_000,
+        cache_read_tokens: 100_000, // 105k < 300k
+        output_tokens: 9_000,
+        tool_calls: [
+          { id: "c3", name: "update_focus", args: { focus: "More edits" } },
+          { id: "c4", name: "edit_file", args: { Path: "b.ts" } },
+          { id: "c5", name: "edit_file", args: { Path: "b.ts" } },
+        ],
+      },
+      { type: "GENERIC", tool_call_id: "c3", created_at: "2026-11-27T01:01:43Z", content: "ok" },
+      { type: "GENERIC", tool_call_id: "c4", created_at: "2026-11-27T01:01:50Z", content: "ok" },
+      { type: "GENERIC", tool_call_id: "c5", created_at: "2026-11-27T01:03:55Z", content: "ok" },
+      // Network disconnect error between turns
+      {
+        type: "ERROR_MESSAGE",
+        created_at: "2026-11-27T01:03:58Z",
+        error: 'API error (attempt 1): stream reading error: unexpected EOF',
+      },
+      // Turn 3: --cli search using --query and --paths aliases (2 logical ops) + --cli check --file/--from-file (not miscounted as single shell cmd)
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-27T01:04:00Z",
+        input_tokens: 4_000,
+        cache_read_tokens: 50_000,
+        output_tokens: 200,
+        tool_calls: [
+          {
+            id: "c6",
+            name: "run_command",
+            args: {
+              CommandLine:
+                'node "/p/dist/mcp-server.mjs" --cli search --paths src --query foo -q bar',
+            },
+          },
+          {
+            id: "c7",
+            name: "run_command",
+            args: {
+              CommandLine:
+                'node "/p/dist/mcp-server.mjs" --cli check --compact --file .tmp/checks.json',
+            },
+          },
+        ],
+      },
+      { type: "GENERIC", tool_call_id: "c6", created_at: "2026-11-27T01:04:05Z", content: "Command exited with code 0.\n\n## Query 1\n" },
+      { type: "GENERIC", tool_call_id: "c7", created_at: "2026-11-27T01:04:05Z", content: "Checks: 2/2 passed\n" },
+      // Turn 4: errored PLANNER_RESPONSE WITH non-zero ctxTok still counts as network disconnect
+      {
+        type: "PLANNER_RESPONSE",
+        status: "ERROR",
+        created_at: "2026-11-27T01:04:10Z",
+        input_tokens: 2_000,
+        cache_read_tokens: 40_000,
+        output_tokens: 0,
+        error: "write tcp: broken pipe",
+      },
+    ];
+
+    const m = analyzeTranscriptSessions([session]);
+    assert.equal(m.llmTimeSec, 110); // 95 + 10 + 5
+    assert.equal(m.streamWaitSec, 125); // 0 (turn 1) + 125 (turn 2, c5-c4) + 0 (turn 3)
+    assert.equal(m.toolExecTimeSec, 15); // 5 + 5 + 5 (turn 3 -> turn 4)
+    assert.equal(m.over300kContextRatio, 1 / 4);
+    assert.equal(m.longSse60sTurns, 2);
+    assert.equal(m.longSse120sTurns, 1);
+    assert.equal(m.networkErrorCount, 2);
+    assert.equal(m.agyCliCalls, 2);
+    assert.equal(m.runChecksSingleCommandCalls, 0);
+    assert.equal(m.agyFastLogicalOps, 4); // 1 apply_edits hunk + 2 --cli search queries + 1 --cli check fallback
+
+    const md = formatMetricsMarkdown(m);
+    assert.match(md, /\| Turns >= 300k context \| 25\.0% \|/);
+    assert.match(md, /\| Long SSE turns \(>=60s \/ >=120s\) \| 2 \/ 1 \|/);
+    assert.match(md, /\| Network\/SSE disconnect errors \| 2 \|/);
+
+    // Verify edge cases: empty error + content fallback ("stream interrupted"), non-network yaml EOF ignored,
+    // ERROR_MESSAGE retry backoff not counted as long SSE, and compare/split markdown formatting
+    const edgeSession: TranscriptStep[] = [
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-27T02:00:00Z",
+        input_tokens: 1_000,
+        output_tokens: 100,
+      },
+      {
+        type: "ERROR_MESSAGE",
+        created_at: "2026-11-27T02:00:10Z",
+        error: "",
+        content: "stream interrupted by proxy",
+      },
+      {
+        type: "ERROR_MESSAGE",
+        created_at: "2026-11-27T02:00:20Z",
+        error: "yaml: unexpected EOF while parsing config",
+      },
+      {
+        // +150s later after ERROR_MESSAGE retry backoff -> MUST NOT count as long SSE
+        type: "PLANNER_RESPONSE",
+        status: "ERROR",
+        created_at: "2026-11-27T02:02:30Z",
+        content: "http2: connection reset by peer",
+      },
+      {
+        // Non-network error with network terms mentioned in model prose must NOT false-positive
+        type: "PLANNER_RESPONSE",
+        status: "ERROR",
+        created_at: "2026-11-27T02:02:40Z",
+        error: "429 Too Many Requests",
+        content: "Fix broken pipe and ECONNRESET by setting keep-alive-idle",
+      },
+    ];
+    const edgeMetrics = analyzeTranscriptSessions([edgeSession]);
+    assert.equal(edgeMetrics.longSse60sTurns, 0);
+    assert.equal(edgeMetrics.longSse120sTurns, 0);
+    assert.equal(edgeMetrics.networkErrorCount, 2);
+
+    const cmpMd = formatCompareMarkdown(m, edgeMetrics);
+    assert.match(cmpMd, /\| Long SSE turns \(>=60s \/ >=120s\) \| 2 \/ 1 \| 0 \/ 0 \| -100\.0% \/ -100\.0% \|/);
+    const splitMd = formatUsageSplitMarkdown({
+      overall: m,
+      withoutAgyFast: edgeMetrics,
+      withAgyFast: m,
+    });
+    assert.match(splitMd, /\| Long SSE turns \(>=60s \/ >=120s\) \| 2 \/ 1 \| 0 \/ 0 \| 2 \/ 1 \| - \|/);
+    assert.match(splitMd, /\| Network\/SSE disconnect errors \| 2 \| 2 \| 2 \| - \|/);
   });
 });

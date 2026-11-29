@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -85,6 +86,25 @@ function getUpdaterCacheDir() {
   return custom
     ? path.resolve(custom)
     : path.join(getHomeDir(), ".gemini", "cache", PLUGIN_NAME);
+}
+
+async function getUpdaterStatePath(targetDir) {
+  const custom = process.env.AGY_FAST_CACHE_DIR?.trim();
+  const cacheDir = getUpdaterCacheDir();
+  if (custom || !targetDir || !String(targetDir).trim()) {
+    return path.join(cacheDir, "update-state.json");
+  }
+  const canonTarget = toComparePath(await canonicalizeExistingPath(targetDir));
+  const canonDefault = toComparePath(await canonicalizeExistingPath(getGlobalPluginDir()));
+  if (canonTarget === canonDefault) {
+    return path.join(cacheDir, "update-state.json");
+  }
+  const installKey = crypto
+    .createHash("sha256")
+    .update(canonTarget)
+    .digest("hex")
+    .slice(0, 16);
+  return path.join(cacheDir, "installs", installKey, "update-state.json");
 }
 
 async function readJsonSafe(filePath) {
@@ -345,7 +365,7 @@ Options:
   --prompt, --interactive, -i   (update) Check GitHub and ask before updating ([y]es/[n]o/[s]kip)
   --skip-version <ver|none>     (update) Skip notifications/auto-updates for a version ('none' clears)
   --force                       (update) Re-apply even if already on the same version
-  --auto-update auto|notify|off Configure background auto-update mode
+  --auto-update notify|auto|off Configure background update mode (default notify)
   --interval <hours>            Configure background check interval in hours (default 4)
   --channel release|main        Configure update channel (default release)
   --repo <url>                  Override git repository URL for updates
@@ -1126,6 +1146,219 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   return { synced: true, mode };
 }
 
+const STORAGE_STALE_DAYS = 60;
+const STORAGE_WARN_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+const STORAGE_SCAN_BUDGET_MS = 2500;
+const STORAGE_STAT_CONCURRENCY = 16;
+
+function formatByteSize(bytes) {
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KiB`;
+  }
+  return `${bytes} B`;
+}
+
+function expandHomePath(rawPath) {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return getHomeDir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(getHomeDir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+async function runBoundedPool(items, concurrency, deadlineMs, worker) {
+  let cursor = 0;
+  let timedOut = false;
+  const workerCount = Math.min(concurrency, items.length);
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (cursor < items.length) {
+      if (Date.now() >= deadlineMs) {
+        timedOut = true;
+        return;
+      }
+      const idx = cursor++;
+      await worker(items[idx]);
+    }
+  });
+  await Promise.all(runners);
+  return timedOut;
+}
+
+async function inspectLocalAntigravityStorage() {
+  const deadlineMs = Date.now() + STORAGE_SCAN_BUDGET_MS;
+  let partial = false;
+  const home = getHomeDir();
+  const appDirsByKey = new Map();
+  const addAppDir = async (candidate) => {
+    if (!candidate) return;
+    if (Date.now() >= deadlineMs) {
+      partial = true;
+      return;
+    }
+    const resolved = path.resolve(expandHomePath(candidate));
+    const key = toComparePath(await canonicalizeExistingPath(resolved));
+    if (!appDirsByKey.has(key)) appDirsByKey.set(key, resolved);
+  };
+
+  const geminiRootsByKey = new Map();
+  for (const candidate of [
+    path.join(home, ".gemini"),
+    process.env.GEMINI_HOME?.trim() || "",
+  ]) {
+    if (!candidate) continue;
+    if (Date.now() >= deadlineMs) {
+      partial = true;
+      break;
+    }
+    const resolved = path.resolve(expandHomePath(candidate));
+    const key = toComparePath(await canonicalizeExistingPath(resolved));
+    if (!geminiRootsByKey.has(key)) geminiRootsByKey.set(key, resolved);
+  }
+  for (const geminiDir of geminiRootsByKey.values()) {
+    for (const sub of ["antigravity", "antigravity-cli", "antigravity-ide", "antigravity-acp"]) {
+      await addAppDir(path.join(geminiDir, sub));
+      if (partial) break;
+    }
+    if (partial) break;
+  }
+
+  // Include T3 Code isolated ACP profiles (~/.t3/userdata/providers/antigravity/*/antigravity-acp)
+  if (!partial) {
+    const t3ProvidersRoot = path.join(home, ".t3", "userdata", "providers", "antigravity");
+    try {
+      const t3Entries = await fs.readdir(t3ProvidersRoot, { withFileTypes: true });
+      for (const ent of t3Entries) {
+        if (Date.now() >= deadlineMs) {
+          partial = true;
+          break;
+        }
+        if (!ent.isDirectory()) continue;
+        await addAppDir(path.join(t3ProvidersRoot, ent.name, "antigravity-acp"));
+        if (partial) break;
+      }
+    } catch {
+      // ~/.t3 not present
+    }
+  }
+
+  // Include explicit ANTIGRAVITY_APP_DATA_DIR if configured
+  const envAppData = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim();
+  if (!partial && envAppData) {
+    await addAppDir(envAppData);
+  }
+
+  const staleCutoffMs = Date.now() - STORAGE_STALE_DAYS * 24 * 60 * 60 * 1000;
+  let conversationDbBytes = 0;
+  let conversationDbFiles = 0;
+  let transcriptBytes = 0;
+  let brainSessionDirs = 0;
+  let staleSessions60d = 0;
+
+  const seenConvDirs = new Set();
+  const seenBrainDirs = new Set();
+
+  for (const appDir of appDirsByKey.values()) {
+    if (Date.now() >= deadlineMs) {
+      partial = true;
+      break;
+    }
+
+    const convDir = path.join(appDir, "conversations");
+    const convKey = toComparePath(await canonicalizeExistingPath(convDir));
+    if (!seenConvDirs.has(convKey)) {
+      seenConvDirs.add(convKey);
+      try {
+        const entries = await fs.readdir(convDir, { withFileTypes: true });
+        const fileEntries = entries.filter((ent) => ent.isFile());
+        const hitCap = await runBoundedPool(
+          fileEntries,
+          STORAGE_STAT_CONCURRENCY,
+          deadlineMs,
+          async (ent) => {
+            try {
+              const st = await fs.stat(path.join(convDir, ent.name));
+              conversationDbBytes += st.size;
+              if (/\.(?:db|pb)$/i.test(ent.name)) {
+                conversationDbFiles += 1;
+              }
+            } catch {
+              // Ignore transient/vanished files
+            }
+          },
+        );
+        if (hitCap) partial = true;
+      } catch {
+        // Directory not present
+      }
+    }
+
+    if (Date.now() >= deadlineMs) {
+      partial = true;
+      break;
+    }
+
+    const brainDir = path.join(appDir, "brain");
+    const brainKey = toComparePath(await canonicalizeExistingPath(brainDir));
+    if (!seenBrainDirs.has(brainKey)) {
+      seenBrainDirs.add(brainKey);
+      try {
+        const entries = await fs.readdir(brainDir, { withFileTypes: true });
+        const dirEntries = entries.filter((ent) => ent.isDirectory());
+        const hitCap = await runBoundedPool(
+          dirEntries,
+          STORAGE_STAT_CONCURRENCY,
+          deadlineMs,
+          async (ent) => {
+            const sessDir = path.join(brainDir, ent.name);
+            let latestMtime = 0;
+            try {
+              const dirSt = await fs.stat(sessDir);
+              latestMtime = dirSt.mtimeMs;
+              brainSessionDirs += 1;
+            } catch {
+              return;
+            }
+            for (const logName of ["transcript.jsonl", "transcript_full.jsonl"]) {
+              try {
+                const st = await fs.stat(
+                  path.join(sessDir, ".system_generated", "logs", logName),
+                );
+                transcriptBytes += st.size;
+                if (st.mtimeMs > latestMtime) latestMtime = st.mtimeMs;
+              } catch {
+                // Optional log file
+              }
+            }
+            if (latestMtime > 0 && latestMtime < staleCutoffMs) {
+              staleSessions60d += 1;
+            }
+          },
+        );
+        if (hitCap) partial = true;
+      } catch {
+        // Directory not present
+      }
+    }
+  }
+
+  return {
+    totalTrackedBytes: conversationDbBytes + transcriptBytes,
+    conversationDbBytes,
+    conversationDbFiles,
+    transcriptBytes,
+    brainSessionDirs,
+    staleSessions60d,
+    partial,
+  };
+}
+
 async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const nodeVer = checkNodeVersion();
   const hasRg = hasCommand("rg", ["--version"]);
@@ -1142,6 +1375,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     hookLatencyMs: null,
     hookBytes: null,
     agyValidated: null,
+    localStorage: null,
   };
 
   if (!exists) {
@@ -1176,12 +1410,13 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const installedVersion =
     manifest && typeof manifest.version === "string" ? manifest.version : "unknown";
   const cacheDir = getUpdaterCacheDir();
+  const statePath = await getUpdaterStatePath(targetDir);
   const updaterCfg = (await readJsonSafe(path.join(cacheDir, "config.json"))) || {};
-  const updaterState = (await readJsonSafe(path.join(cacheDir, "update-state.json"))) || {};
+  const updaterState = (await readJsonSafe(statePath)) || {};
   const effectiveAutoMode =
     process.env.AGY_FAST_AUTO_UPDATE?.trim().toLowerCase() ||
     updaterCfg.autoUpdate ||
-    "auto";
+    "notify";
   const effectiveInterval =
     process.env.AGY_FAST_UPDATE_INTERVAL_HOURS?.trim() ||
     updaterCfg.checkIntervalHours ||
@@ -1231,6 +1466,9 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       )
     : [];
   report.isolatedProfiles = isolatedProfiles;
+  report.localStorage = doctorOpts.checkStorage
+    ? await inspectLocalAntigravityStorage()
+    : null;
 
   const missingTools = EXPECTED_MCP_TOOLS.filter((t) => !mcpCheck.tools.includes(t));
   const hasAllExpectedTools = missingTools.length === 0;
@@ -1335,6 +1573,22 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
               ? `BROKEN (${iso.pluginDir})`
               : `MISSING (${iso.pluginDir} — run 'install' to sync)`;
       console.log(`  - ${iso.label}: ${desc}`);
+    }
+    const stg = report.localStorage;
+    if (stg && (stg.totalTrackedBytes > 0 || stg.brainSessionDirs > 0)) {
+      const staleNote =
+        stg.staleSessions60d > 0
+          ? `; ${stg.staleSessions60d} session(s) older than ${STORAGE_STALE_DAYS}d`
+          : "";
+      const partialNote = stg.partial ? "; partial scan (time budget reached)" : "";
+      console.log(
+        `  - Storage     : ${formatByteSize(stg.totalTrackedBytes)} tracked (conversations: ${formatByteSize(stg.conversationDbBytes)} / ${stg.conversationDbFiles} DBs, transcripts: ${formatByteSize(stg.transcriptBytes)} / ${stg.brainSessionDirs} brain dirs${staleNote}${partialNote})`,
+      );
+      if (stg.totalTrackedBytes >= STORAGE_WARN_BYTES || stg.staleSessions60d >= 50) {
+        console.log(
+          "      Tip: archive or prune old local Antigravity conversations/brain sessions (e.g. ~/.gemini/antigravity* or custom GEMINI_HOME) periodically to keep disk & benchmark scans lean (read-only notice; agy-fast never deletes your history).",
+        );
+      }
     }
   }
 
@@ -1550,7 +1804,7 @@ async function runConfig(opts) {
 
   if (!opts.quiet) {
     console.log(`agy-fast updater config (${cfgPath}):`);
-    console.log(`  - autoUpdate        : ${cfg.autoUpdate || "auto"}`);
+    console.log(`  - autoUpdate        : ${cfg.autoUpdate || "notify"}`);
     console.log(`  - checkIntervalHours: ${cfg.checkIntervalHours || 4}`);
     console.log(`  - channel           : ${cfg.channel || "release"}`);
     console.log(`  - repoUrl           : ${cfg.repoUrl || "https://github.com/INK-Q/agy-fast.git"}`);
@@ -1675,6 +1929,12 @@ async function runUpdate(opts) {
     } else {
       if (!opts.quiet) {
         console.log(checkParsed.message);
+        if (checkParsed.commitSha) {
+          console.log(`Commit       : ${checkParsed.commitSha.slice(0, 12)}`);
+        }
+        if (checkParsed.compareUrl) {
+          console.log(`Compare diff : ${checkParsed.compareUrl}`);
+        }
         if (checkParsed.releaseUrl) {
           console.log(`Release notes: ${checkParsed.releaseUrl}`);
         }
@@ -1727,6 +1987,12 @@ async function runUpdate(opts) {
   if (!opts.quiet) {
     console.log(parsed.message);
     if (opts.checkOnly && parsed.status === "available") {
+      if (parsed.commitSha) {
+        console.log(`Commit       : ${parsed.commitSha.slice(0, 12)}`);
+      }
+      if (parsed.compareUrl) {
+        console.log(`Compare diff : ${parsed.compareUrl}`);
+      }
       if (parsed.releaseUrl) {
         console.log(`Release notes: ${parsed.releaseUrl}`);
       }
@@ -1737,7 +2003,10 @@ async function runUpdate(opts) {
         );
       }
       console.log(
-        `  - Notify-only: node "${installerScriptPath}" config --auto-update notify`,
+        `  - Auto-update: node "${installerScriptPath}" config --auto-update auto`,
+      );
+      console.log(
+        `  - Turn off   : node "${installerScriptPath}" config --auto-update off`,
       );
     }
   }
@@ -1971,7 +2240,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   const rows = [];
   if (enabled.has("quick_outline")) {
     rows.push(
-      "| Map symbol/section line ranges in large/unknown files (>300 lines; 10-20 files/batch, max 40) | `quick_outline` | Avoids blind full-file reads |",
+      "| Map symbol/section line ranges in unknown large files (>800 lines, or >=3 >300-line files; max 40) | `quick_outline` | Avoids blind full-file reads |",
     );
   }
   if (enabled.has("read_slices")) {
@@ -1986,7 +2255,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("apply_edits")) {
     rows.push(
-      "| Apply >=2 non-contiguous hunks, multi-file edits, or edit + inline `verify` | `apply_edits` | `create` XOR `hunks`; atomic or `bestEffort: true` |",
+      "| Apply >=2 non-contiguous hunks, multi-file edits, or edit + inline `verify` | `apply_edits` | `create` XOR `hunks`; omit bounds on unique blocks |",
     );
   }
   if (enabled.has("run_checks")) {
@@ -1996,16 +2265,16 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
 
   const bullets = [
-    "- **Pass explicit `cwd` when `roots/list` is unavailable**: Provide an absolute workspace `cwd` on tool calls when running in hosts without MCP `roots/list`.",
+    "- **Pass explicit `cwd` when `roots/list` is unavailable**: Provide an absolute workspace `cwd` on tool calls when running in hosts without MCP `roots/list` (or pass explicit full absolute target paths).",
   ];
   if (enabled.has("quick_outline")) {
     bullets.push(
-      "- **Outline before reading**: For unknown files >300 lines, run `quick_outline` first to map exact line ranges, then fetch targeted ranges.",
+      "- **Outline before reading**: For unknown files >800 lines (or >=3 >300-line files), run `quick_outline` first to map exact line ranges, then fetch targeted ranges.",
     );
   }
   if (enabled.has("read_slices")) {
     bullets.push(
-      "- **Use `read_slices` for targeted small ranges**: Prefer `lineRanges: ['path:start-end,s2-e2']` for <=150 total lines; for larger reads, use native ranged file reads instead of bulk-slicing >150 lines (8.8 KB inline cap).",
+      "- **Use `read_slices` for targeted small ranges**: Prefer `lineRanges: ['path:start-end,s2-e2']` for <=150 total lines (max 30 slices/lineRanges, max 40 outlines); for larger reads, use native ranged file reads instead of bulk-slicing >150 lines (8.8 KB inline cap).",
     );
   }
   if (enabled.has("batch_search")) {
@@ -2015,12 +2284,17 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("apply_edits")) {
     bullets.push(
-      "- **Safe multi-file edits**: Use `create` XOR `hunks` per entry; pass `bestEffort: true` when touching >=3 files so one mismatch does not roll back valid edits, and keep inline `verify` commands fast (<45s; `verifyTimeoutSec` max `150`s).",
+      "- **Safe multi-file edits**: Never call `apply_edits` in read-only plan modes; writes stay inside `cwd` by default (`AGY_FAST_ALLOW_OUTSIDE_CWD=1` to opt out). Use `create` XOR `hunks` per entry; omit `startLine`/`endLine` on unique code blocks (unique drifts `<=50` lines auto-recover); pass `bestEffort: true` when touching >=3 files so one mismatch does not roll back valid edits, pass `diff: true` for compact `+-2`-line diffs when helpful, and keep inline `verify` commands fast (<=45s; `verifyTimeoutSec` max `150`s).",
     );
   }
   if (enabled.has("run_checks")) {
     bullets.push(
-      "- **Use `run_checks` for >=2 commands**: Keep single lightweight commands in the native shell; default to `outputMode: \"compact\"` (use `\"full\"` only when passing stdout is needed) and stay within the shared `150`s MCP budget.",
+      "- **Use `run_checks` for >=2 commands**: Keep single lightweight commands in the native shell (or use `run_checks` when 1 command emits >10 KB noisy logs); default to `outputMode: \"compact\"` (use `\"full\"` only when passing stdout is needed) and stay within the shared `150`s MCP budget.",
+    );
+  }
+  if (enabled.has("batch_search") || enabled.has("apply_edits") || enabled.has("run_checks")) {
+    bullets.push(
+      "- **Inspect saved spill files on demand**: When a truncated output ends with `Full output saved: <path>`, inspect the saved file via targeted ranged reads or `batch_search`.",
     );
   }
 
@@ -2035,8 +2309,13 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
     .filter(([tool]) => enabled.has(tool))
     .map(([, sub]) => sub);
   if (cliSubcmds.length > 0) {
+    const cliNotes = [];
+    if (enabled.has("batch_search")) {
+      cliNotes.push("put per-query modifiers before each query");
+    }
+    cliNotes.push("supports `--from-file`/`--file <json>` for JSON payloads");
     bullets.push(
-      `- **CLI fallback for subagents/scripts**: Invoke \`node "${escapePosixDoubleQuoted(mcpEntryPosix)}" --cli <${cliSubcmds.join("|")}> ...\` (put per-query modifiers before each query).`,
+      `- **CLI fallback for subagents/scripts**: Invoke \`node "${escapePosixDoubleQuoted(mcpEntryPosix)}" --cli <${cliSubcmds.join("|")}> ...\` (${cliNotes.join("; ")}).`,
     );
   }
 
@@ -2122,7 +2401,10 @@ async function main() {
     case "status":
     case "doctor": {
       const checkIsolated = !opts.isProject && !opts.isCustomTarget && !opts.skipAcp;
-      const { ok } = await runDoctor(opts.targetDir, opts.quiet, { checkIsolated });
+      const { ok } = await runDoctor(opts.targetDir, opts.quiet, {
+        checkIsolated,
+        checkStorage: true,
+      });
       if (!ok) process.exitCode = 1;
       break;
     }

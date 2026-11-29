@@ -22,12 +22,14 @@ import {
   DEFAULT_INLINE_MAX_BYTES,
   fitSectionsToByteBudget,
   formatExitFailureLabel,
+  normalizeTerminalOutput,
   prepareCompactCommandOutput,
   renderPreparedCompactCommandOutput,
   sliceSafeChars,
   truncateHeadTailWithByteNotice,
   truncateWithByteNotice,
 } from "../utils/output-filter.js";
+import { reserveSpill } from "../utils/spill.js";
 
 export interface EditHunk {
   target: string;
@@ -82,6 +84,7 @@ interface PlannedWrite {
   lineDelta: number;
   created: boolean;
   isNoOp: boolean;
+  shiftedHunks?: string[];
   diffText?: string;
 }
 
@@ -144,33 +147,38 @@ function getLineWindowOffsets(
 
   const totalLines = lineStarts.length;
   const sLine = startLine !== undefined ? Math.trunc(startLine) : 1;
-  const eLine =
-    endLine !== undefined ? Math.min(totalLines, Math.trunc(endLine)) : totalLines;
+  const requestedEnd = endLine !== undefined ? Math.trunc(endLine) : undefined;
 
-  if (sLine > totalLines) {
+  if (requestedEnd !== undefined && requestedEnd < sLine) {
+    throw new Error(`Invalid line range: startLine (${sLine}) > endLine (${requestedEnd}). Correct the line bounds for this path.`);
+  }
+  if (startLine !== undefined && sLine > totalLines) {
+    // Return an empty window so planHunksForContent can still scan the whole
+    // file for line-drifted exact matches before reporting the length error.
     return { windowStart: text.length, windowEnd: text.length };
   }
-  if (eLine < sLine) {
-    throw new Error(`Invalid line range: startLine (${sLine}) > endLine (${eLine})`);
-  }
 
-  const windowStart = lineStarts[sLine - 1]!;
+  const eLine = Math.min(totalLines, requestedEnd ?? totalLines);
+  const windowStart = lineStarts[sLine - 1] ?? text.length;
   const windowEnd =
     eLine < totalLines ? lineStarts[eLine]! : text.length;
   return { windowStart, windowEnd };
 }
 
 const MAX_NEARBY_LINES = 26;
+const MAX_DRIFT_RECOVERY_LINES = 50;
 
 function formatNearbyLines(
   text: string,
   startLine?: number,
   endLine?: number,
 ): string {
-  const lines = text.split("\n");
   if (startLine === undefined && endLine === undefined) return "";
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
   const from = Math.max(1, (startLine ?? endLine ?? 1) - 2);
   const rawTo = Math.min(lines.length, (endLine ?? startLine ?? 1) + 2);
+  if (from > rawTo) return "";
   const truncated = rawTo - from + 1 > MAX_NEARBY_LINES;
   const to = truncated ? from + MAX_NEARBY_LINES - 1 : rawTo;
   const snippet: string[] = [];
@@ -363,9 +371,24 @@ function planHunksForContent(
   normalizedContent: string,
   hunks: EditHunk[],
   displayPath: string,
-): { newNormalized: string; appliedMatches: number; spans: MatchSpan[]; errors: string[] } {
+): {
+  newNormalized: string;
+  appliedMatches: number;
+  spans: MatchSpan[];
+  shiftedHunks: string[];
+  errors: string[];
+} {
   const lineStarts = computeLineStarts(normalizedContent);
+  // Drop the EOF marker from the editable line range (keep it for 0-byte
+  // files, where the single entry is also the start of line 1).
+  if (
+    normalizedContent.length > 0 &&
+    lineStarts.at(-1) === normalizedContent.length
+  ) {
+    lineStarts.pop();
+  }
   const spans: MatchSpan[] = [];
+  const shiftedHunks: string[] = [];
   const errors: string[] = [];
 
   for (let idx = 0; idx < hunks.length; idx++) {
@@ -418,7 +441,7 @@ function planHunksForContent(
       const rangeNote = hasRange
         ? ` within lines ${hunk.startLine ?? 1}-${hunk.endLine ?? lineStarts.length}`
         : "";
-      let hint = "";
+      let hint = " Re-read the file and copy the exact current target, including whitespace, or correct 'path'.";
       if (hasRange) {
         // Check if exact target exists outside the provided line window (line drift)
         const globalOffsets: number[] = [];
@@ -433,24 +456,89 @@ function planHunksForContent(
           gPos = found + Math.max(1, normTarget.length);
         }
         if (globalOffsets.length > 0) {
+          // Auto-recover when the target has a single globally unique exact match within a
+          // tight line-drift margin (and replaceAll is not requested), eliminating wasted
+          // retry turns caused by minor line shifts from earlier edits.
+          if (!hunk.replaceAll && globalOffsets.length === 1) {
+            const uniqueOffset = globalOffsets[0]!;
+            const matchStartLine = offsetToLine(lineStarts, uniqueOffset);
+            const matchEndOffset =
+              normTarget.length > 0 ? uniqueOffset + normTarget.length - 1 : uniqueOffset;
+            const matchEndLine = offsetToLine(lineStarts, matchEndOffset);
+            const reqStart =
+              hunk.startLine !== undefined ? Math.trunc(hunk.startLine) : 1;
+            const reqEnd =
+              hunk.endLine !== undefined
+                ? Math.trunc(hunk.endLine)
+                : Math.max(reqStart, lineStarts.length);
+            const driftLines =
+              matchEndLine < reqStart
+                ? reqStart - matchEndLine
+                : matchStartLine > reqEnd
+                  ? matchStartLine - reqEnd
+                  : 0;
+            if (driftLines <= MAX_DRIFT_RECOVERY_LINES) {
+              const fromLabel =
+                hunk.endLine === undefined && reqStart > lineStarts.length
+                  ? `${reqStart}+`
+                  : reqStart === reqEnd
+                    ? `${reqStart}`
+                    : `${reqStart}-${reqEnd}`;
+              const toLabel = formatMatchLineRange(
+                lineStarts,
+                uniqueOffset,
+                normTarget.length,
+              );
+              shiftedHunks.push(`L${fromLabel}->${toLabel}`);
+              spans.push({
+                start: uniqueOffset,
+                end: uniqueOffset + normTarget.length,
+                replacement: normReplacement,
+                hunkIndex: idx,
+              });
+              continue;
+            }
+          }
           const hitLines = globalOffsets
             .map((o) => formatMatchLineRange(lineStarts, o, normTarget.length))
             .join(", ");
-          hint = ` Exact match found outside range at ${hitLines} — adjust startLine/endLine or omit them.`;
+          let action = "choose bounds covering the intended matches.";
+          if (globalOffsets.length === 1 && !hunk.replaceAll) {
+            const start = globalOffsets[0]!;
+            const firstLine = offsetToLine(lineStarts, start);
+            const lastLine = offsetToLine(lineStarts, start + normTarget.length - 1);
+            action = `use startLine: ${firstLine}, endLine: ${lastLine} or omit both bounds.`;
+          } else if (!hunk.replaceAll) {
+            action = "narrow the bounds to one match or include more surrounding text.";
+          }
+          hint = ` Exact match found outside range at ${hitLines} — check 'path', then ${action}`;
         } else {
+          // No exact match anywhere: an explicit startLine past EOF is the
+          // actionable root cause, so report the real file length now.
+          const outOfBoundsStart =
+            hunk.startLine !== undefined &&
+            Math.trunc(hunk.startLine) > lineStarts.length;
+          if (outOfBoundsStart) {
+            const totalLines = lineStarts.length;
+            const unit = totalLines === 1 ? "line" : "lines";
+            errors.push(
+              `${displayPath} hunk #${idx + 1}: startLine ${Math.trunc(hunk.startLine!)} exceeds file length (${totalLines} ${unit}). Check 'path' and refresh the line bounds.`,
+            );
+            continue;
+          }
           const effStart = hunk.startLine ?? 1;
           const effEnd = hunk.endLine ?? lineStarts.length;
           if (effEnd - effStart + 1 > MAX_NEARBY_LINES - 4) {
-            hint =
+            hint +=
               findClosestRegionSnippet(normalizedContent, normTarget, effStart, effEnd) ||
               findClosestRegionSnippet(normalizedContent, normTarget) ||
               formatNearbyLines(normalizedContent, effStart, effEnd);
           } else {
-            hint = formatNearbyLines(normalizedContent, hunk.startLine, hunk.endLine);
+            hint += formatNearbyLines(normalizedContent, hunk.startLine, hunk.endLine);
           }
         }
       } else {
-        hint = findClosestRegionSnippet(normalizedContent, normTarget);
+        hint += findClosestRegionSnippet(normalizedContent, normTarget);
       }
       errors.push(
         `${displayPath} hunk #${idx + 1}: target text not found${rangeNote}.${hint}`,
@@ -464,7 +552,7 @@ function planHunksForContent(
         .map((o) => formatMatchLineRange(lineStarts, o, normTarget.length, ""))
         .join(", ");
       errors.push(
-        `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). Provide startLine/endLine, more surrounding context, or set replaceAll: true.`,
+        `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). Narrow the line bounds or include more surrounding text. Set replaceAll: true only if every match in scope should change.`,
       );
       continue;
     }
@@ -480,7 +568,13 @@ function planHunksForContent(
   }
 
   if (errors.length > 0) {
-    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], errors };
+    return {
+      newNormalized: normalizedContent,
+      appliedMatches: 0,
+      spans: [],
+      shiftedHunks: [],
+      errors,
+    };
   }
 
   spans.sort((a, b) => a.start - b.start || a.end - b.end);
@@ -490,13 +584,19 @@ function planHunksForContent(
     if (curr.start < prev.end) {
       const line = offsetToLine(lineStarts, curr.start);
       errors.push(
-        `${displayPath}: hunk #${prev.hunkIndex + 1} and hunk #${curr.hunkIndex + 1} overlap near line ${line}.`,
+        `${displayPath}: hunk #${prev.hunkIndex + 1} and hunk #${curr.hunkIndex + 1} overlap near line ${line}. Combine them into one hunk using the current file text as the target.`,
       );
     }
   }
 
   if (errors.length > 0) {
-    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], errors };
+    return {
+      newNormalized: normalizedContent,
+      appliedMatches: 0,
+      spans: [],
+      shiftedHunks: [],
+      errors,
+    };
   }
 
   const pieces: string[] = [];
@@ -512,6 +612,7 @@ function planHunksForContent(
     newNormalized: pieces.join(""),
     appliedMatches: spans.length,
     spans,
+    shiftedHunks,
     errors: [],
   };
 }
@@ -679,6 +780,43 @@ export function isGitInternalPath(
   return false;
 }
 
+export function isPathWithinDir(
+  targetPath: string,
+  baseDir: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const normBase =
+    platform === "win32"
+      ? pathMod.resolve(baseDir).toLowerCase()
+      : pathMod.resolve(baseDir);
+  const normTarget =
+    platform === "win32"
+      ? pathMod.resolve(targetPath).toLowerCase()
+      : pathMod.resolve(targetPath);
+  const rel = pathMod.relative(normBase, normTarget);
+  if (rel === "") {
+    return true;
+  }
+  return rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel);
+}
+
+function isOutsideCwdWriteAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  let raw: string | undefined;
+  if (process.platform === "win32") {
+    for (const [key, value] of Object.entries(env)) {
+      if (key.toUpperCase() === "AGY_FAST_ALLOW_OUTSIDE_CWD") {
+        raw = value;
+        break;
+      }
+    }
+  } else {
+    raw = env.AGY_FAST_ALLOW_OUTSIDE_CWD;
+  }
+  const norm = (raw ?? "").trim().toLowerCase();
+  return norm === "1" || norm === "true" || norm === "yes" || norm === "on";
+}
+
 async function canonicalizeTargetPath(absPath: string): Promise<string> {
   try {
     return await fs.realpath(absPath);
@@ -813,6 +951,9 @@ async function writePlannedFiles(plans: PlannedWrite[]): Promise<void> {
         } catch {
           // ignore cleanup failure
         }
+        // An earlier plan may have created this target as a parent directory.
+        // Do not attempt a direct file write or unlink it as a file on rollback.
+        if (createdDirSet.has(target)) throw renameErr;
         written.push(plan);
         if (plan.originalSymlinkTarget) {
           // Replace dangling symlink itself instead of following it on fallback write
@@ -861,8 +1002,10 @@ async function writePlannedFiles(plans: PlannedWrite[]): Promise<void> {
     for (let i = createdDirs.length - 1; i >= 0; i--) {
       try {
         await fs.rmdir(createdDirs[i]!);
-      } catch {
-        // Ignore ENOENT / ENOTEMPTY / permission errors
+      } catch (cleanupErr) {
+        if ((cleanupErr as NodeJS.ErrnoException).code !== "ENOENT") {
+          rollbackFailures.push(`${createdDirs[i]}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
+        }
       }
     }
     const message = err instanceof Error ? err.message : String(err);
@@ -884,7 +1027,7 @@ function corruptedEditsError(items: CorruptedItem[]): { text: string; isError: b
       toolName: "apply_edits",
       items,
       fallbackAdvice:
-        "immediately fall back to parallel built-in edit_file / write_file calls for these file(s).",
+        "fall back to built-in edit_file / write_file for this batch only. Use apply_edits again for the next batch.",
     }),
     isError: true,
   };
@@ -1063,8 +1206,8 @@ function formatBestEffortPartialResult(params: {
 }): string {
   const { partialHeader, errors, summaryLines, noOpCount, dryRun, verifySkipped, maxBytes } = params;
   const failedHeading = dryRun
-    ? "Failed (fix only these):"
-    : "Failed (retry ONLY these failed file(s); do NOT re-send applied files):";
+    ? "Failed (correct these files and retry the full dry run):"
+    : "Failed (retry all intended edits for these failed files; skip applied files):";
   const failedFull = `${failedHeading}\n- ${errors.join("\n- ")}`;
   const appliedFull = `Applied:\n${summaryLines.join("\n")}`;
   const verifyNote = verifySkipped
@@ -1763,9 +1906,22 @@ export async function runApplyEdits(
   const includeDiff = input.diff === true;
 
   const baseCwd = resolvePath(input.cwd || process.cwd());
+  const allowOutsideCwd = isOutsideCwdWriteAllowed();
+  const canonicalBaseCwd = await canonicalizeTargetPath(baseCwd);
 
   if (!input.dryRun && validatedVerify?.cwd) {
     const resolvedVerifyCwd = resolvePath(validatedVerify.cwd, baseCwd);
+    const canonicalVerifyCwd = await canonicalizeTargetPath(resolvedVerifyCwd);
+    if (
+      !allowOutsideCwd &&
+      (!isPathWithinDir(resolvedVerifyCwd, baseCwd) ||
+        !isPathWithinDir(canonicalVerifyCwd, canonicalBaseCwd))
+    ) {
+      return {
+        text: `Validation failed (0 files modified):\n- 'verify.cwd' escapes workspace cwd (${baseCwd}): ${validatedVerify.cwd}. Pass the target project's 'cwd' explicitly, or set AGY_FAST_ALLOW_OUTSIDE_CWD=1 if cross-workspace execution is intentional.`,
+        isError: true,
+      };
+    }
     try {
       const st = await fs.stat(resolvedVerifyCwd);
       if (!st.isDirectory()) {
@@ -1815,6 +1971,16 @@ export async function runApplyEdits(
       for (const err of entry.hunkAliasErrors) {
         errors.push(`${relPath} hunk #${err.hunkIndex + 1}: ${err.message}`);
       }
+      continue;
+    }
+    if (
+      !allowOutsideCwd &&
+      (!isPathWithinDir(absPath, baseCwd) ||
+        !isPathWithinDir(writeTargetPath, canonicalBaseCwd))
+    ) {
+      errors.push(
+        `${relPath}: refusing to write outside workspace cwd (${baseCwd}). Pass the target project's 'cwd' explicitly, or set AGY_FAST_ALLOW_OUTSIDE_CWD=1 if cross-workspace writes are intentional`,
+      );
       continue;
     }
     if (isGitInternalPath(absPath) || isGitInternalPath(writeTargetPath)) {
@@ -2064,6 +2230,7 @@ export async function runApplyEdits(
       lineDelta,
       created: false,
       isNoOp,
+      ...(planned.shiftedHunks.length > 0 ? { shiftedHunks: planned.shiftedHunks } : {}),
       diffText,
     });
   }
@@ -2071,9 +2238,10 @@ export async function runApplyEdits(
   const bestEffort = Boolean(input.bestEffort);
 
   if (errors.length > 0 && (!bestEffort || plans.length === 0)) {
-    const prefix = bestEffort
+    const heading = bestEffort
       ? "Edit aborted (0 files modified):"
       : "Atomic edit aborted (0 files modified):";
+    const prefix = `${heading}\nRetry the full corrected batch.`;
     const hasSchemaTypeError = errors.some(
       (e) =>
         e.includes("'target' must be") ||
@@ -2116,9 +2284,13 @@ export async function runApplyEdits(
       return `- ${p.relPath}: unchanged (no-op: replacement identical to target)`;
     }
     const deltaStr = p.lineDelta >= 0 ? `+${p.lineDelta}` : `${p.lineDelta}`;
+    const shiftedNote =
+      p.shiftedHunks && p.shiftedHunks.length > 0
+        ? `; auto-shifted ${p.shiftedHunks.join(", ")}`
+        : "";
     const action = p.created
       ? "created"
-      : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"})`;
+      : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${shiftedNote})`;
     return `- ${p.relPath}: ${action}, lines ${deltaStr}`;
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
@@ -2138,7 +2310,7 @@ export async function runApplyEdits(
         summaryLines,
         noOpCount,
         dryRun: Boolean(input.dryRun),
-        verifySkipped: Boolean(!input.dryRun && input.verify),
+        verifySkipped: Boolean(!input.dryRun && validatedVerify),
         maxBytes: DEFAULT_INLINE_MAX_BYTES,
       }),
       isError: true,
@@ -2211,41 +2383,105 @@ export async function runApplyEdits(
         Buffer.byteLength(verifyPrefix, "utf8"),
     );
 
-    let targetChars = Math.min(maxVerifyChars, maxVerifyBodyBytes);
-    let formatted = renderPreparedCompactCommandOutput(
-      preparedVerify,
-      targetChars,
-    ).text;
-    for (let iter = 0; iter < 4; iter++) {
-      const actualBytes = Buffer.byteLength(formatted, "utf8");
-      if (actualBytes <= maxVerifyBodyBytes || targetChars <= 64) break;
-      targetChars = Math.max(
-        64,
-        Math.floor(targetChars * (maxVerifyBodyBytes / actualBytes) * 0.94),
-      );
-      formatted = renderPreparedCompactCommandOutput(
+    const renderVerifyResponse = (
+      bodyCharLimit: number,
+      bodyByteLimit: number,
+      totalByteLimit: number,
+    ): { text: string; appliedSection: string; verifyTruncated: boolean } => {
+      let targetChars = Math.min(bodyCharLimit, bodyByteLimit);
+      let rendered = renderPreparedCompactCommandOutput(
         preparedVerify,
         targetChars,
-      ).text;
-    }
-    if (Buffer.byteLength(formatted, "utf8") > maxVerifyBodyBytes) {
-      formatted = truncateHeadTailWithByteNotice(formatted, maxVerifyBodyBytes);
-    }
+      );
+      let formatted = rendered.text;
+      let verifyTruncated = rendered.truncated;
+      for (let iter = 0; iter < 4; iter++) {
+        const actualBytes = Buffer.byteLength(formatted, "utf8");
+        if (actualBytes <= bodyByteLimit || targetChars <= 64) break;
+        targetChars = Math.max(
+          64,
+          Math.floor(targetChars * (bodyByteLimit / actualBytes) * 0.94),
+        );
+        rendered = renderPreparedCompactCommandOutput(
+          preparedVerify,
+          targetChars,
+        );
+        formatted = rendered.text;
+        if (rendered.truncated) verifyTruncated = true;
+      }
+      if (Buffer.byteLength(formatted, "utf8") > bodyByteLimit) {
+        formatted = truncateHeadTailWithByteNotice(formatted, bodyByteLimit);
+        verifyTruncated = true;
+      }
 
-    const verifySection = `${verifyPrefix}${formatted}`;
-    const remainingAppliedBytes =
-      DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(verifySection, "utf8");
-    const appliedSection = compactSummaryLinesToBytes(
-      header,
-      summaryLines,
-      noOpCount,
-      Math.max(64, remainingAppliedBytes),
+      const verifySection = `${verifyPrefix}${formatted}`;
+      const remainingAppliedBytes =
+        totalByteLimit - Buffer.byteLength(verifySection, "utf8");
+      const appliedSection = compactSummaryLinesToBytes(
+        header,
+        summaryLines,
+        noOpCount,
+        Math.max(64, remainingAppliedBytes),
+      );
+      const combined = `${appliedSection}${verifySection}`;
+      if (Buffer.byteLength(combined, "utf8") <= totalByteLimit) {
+        return { text: combined, appliedSection, verifyTruncated };
+      }
+      return {
+        text: truncateWithByteNotice(combined, totalByteLimit),
+        appliedSection,
+        verifyTruncated: true,
+      };
+    };
+
+    const initialVerify = renderVerifyResponse(
+      maxVerifyChars,
+      maxVerifyBodyBytes,
+      DEFAULT_INLINE_MAX_BYTES,
     );
-    const combined = `${appliedSection}${verifySection}`;
-    let finalText =
-      Buffer.byteLength(combined, "utf8") <= DEFAULT_INLINE_MAX_BYTES
-        ? combined
-        : truncateWithByteNotice(combined, DEFAULT_INLINE_MAX_BYTES);
+    let finalText = initialVerify.text;
+    let appliedSection = initialVerify.appliedSection;
+    let spillFooter = "";
+
+    if (initialVerify.verifyTruncated) {
+      const rawOut = normalizeTerminalOutput(res.stdout);
+      const rawErr = normalizeTerminalOutput(res.stderr);
+      const rawCombined = [rawOut, rawErr].filter(Boolean).join("\n");
+      const rawVerifyBody = res.error
+        ? `spawn error: ${res.error}`
+        : res.timedOut
+          ? rawCombined
+            ? `TIMED OUT\n${rawCombined}`
+            : "TIMED OUT (no output)"
+          : rawCombined || "(no output)";
+      const rawVerifySpill = `Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:\n${rawVerifyBody}\n`;
+      const reservation = reserveSpill({
+        tool: "apply_edits",
+        rawContent: rawVerifySpill,
+        totalMaxChars: Math.min(maxVerifyChars, DEFAULT_INLINE_MAX_BYTES),
+        totalMaxBytes: DEFAULT_INLINE_MAX_BYTES,
+        availableBodyChars: maxVerifyChars,
+        availableBodyBytes: maxVerifyBodyBytes,
+        minBodyChars: 240,
+        minBodyBytes: 240,
+      });
+      if (reservation) {
+        const footer = reservation.commit();
+        if (footer) {
+          const reduced = renderVerifyResponse(
+            maxVerifyChars - reservation.footerChars,
+            maxVerifyBodyBytes - reservation.footerBytes,
+            DEFAULT_INLINE_MAX_BYTES - reservation.footerBytes,
+          );
+          const withFooter = `${reduced.text}${footer}`;
+          if (Buffer.byteLength(withFooter, "utf8") <= DEFAULT_INLINE_MAX_BYTES) {
+            finalText = reduced.text;
+            spillFooter = footer;
+            appliedSection = reduced.appliedSection;
+          }
+        }
+      }
+    }
 
     // Priority: preserve verify diagnostics & applied summary first; only emit compact diff
     // in leftover budget when verify passed and the full applied summary fit without omission.
@@ -2255,7 +2491,10 @@ export async function runApplyEdits(
         .filter((d): d is string => Boolean(d));
       if (diffBlocks.length > 0) {
         const remaining =
-          DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(finalText, "utf8") - 2;
+          DEFAULT_INLINE_MAX_BYTES -
+          Buffer.byteLength(finalText, "utf8") -
+          Buffer.byteLength(spillFooter, "utf8") -
+          2;
         const packedDiff = packCompactDiffsWithinBudget(diffBlocks, remaining);
         if (packedDiff) {
           finalText = `${finalText}\n\n${packedDiff}`;
@@ -2264,7 +2503,7 @@ export async function runApplyEdits(
     }
 
     return {
-      text: finalText,
+      text: spillFooter ? `${finalText}${spillFooter}` : finalText,
       isError: false,
     };
   }

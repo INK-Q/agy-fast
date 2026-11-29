@@ -91,7 +91,7 @@ describe("installer", () => {
     assert.match(docOut, /MCP server\s+: OK/);
     assert.match(docOut, /Host compat\s+: editsFormat=auto/);
     assert.match(docOut, /Version\s+: v\d+\.\d+\.\d+/);
-    assert.match(docOut, /Auto-update\s+: auto/);
+    assert.match(docOut, /Auto-update\s+: notify/);
     const cfgOut = execFileSync(
       process.execPath,
       [INSTALL_SCRIPT, "config", "--edits-format", "string"],
@@ -238,6 +238,12 @@ describe("installer", () => {
     // Must guard exit so `irm ... | iex` does not close the user's interactive terminal
     assert.match(ps1, /if \(\$__agyFastWasFile\)\s*\{[\s\S]*exit \$__agyFastFinalExit/);
     assert.match(ps1, /System\.Collections\.Generic\.List\[string\]/);
+    // Forward mcp/mcp-config, never fall back to CWD under irm | iex, and verify plugin identity
+    assert.match(ps1, /"mcp"/);
+    assert.match(ps1, /"mcp-config"/);
+    assert.doesNotMatch(ps1, /Get-Location/);
+    assert.match(ps1, /ConvertFrom-Json/);
+    assert.match(ps1, /\$manifestObj\.name\s+-eq\s+"agy-fast"/);
   });
 
   it("protects source repo across symlink/case variants, rejects ancestors and non-plugin dirs, and handles empty/symlink targets safely", async () => {
@@ -1023,6 +1029,69 @@ describe("installer", () => {
       );
     } finally {
       await fs.rm(cfgHome, { recursive: true, force: true });
+    }
+  });
+
+  it("reports read-only local Antigravity storage metrics in doctor without modifying user history", async () => {
+    const stgHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-doc-storage-"));
+    try {
+      const env = makeIsolatedEnv(stgHome);
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+
+      // Seed fake conversations DB and a stale (>60d) brain session transcript
+      const convDir = path.join(stgHome, ".gemini", "antigravity", "conversations");
+      const staleLogDir = path.join(
+        stgHome,
+        ".gemini",
+        "antigravity",
+        "brain",
+        "old-session-1",
+        ".system_generated",
+        "logs",
+      );
+      await fs.mkdir(convDir, { recursive: true });
+      await fs.mkdir(staleLogDir, { recursive: true });
+      const dbFile = path.join(convDir, "old-session-1.db");
+      const trFile = path.join(staleLogDir, "transcript.jsonl");
+      await fs.writeFile(dbFile, "x".repeat(4096), "utf8");
+      await fs.writeFile(trFile, '{"type":"USER_INPUT"}\n', "utf8");
+      const oldDate = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+      await fs.utimes(trFile, oldDate, oldDate);
+      await fs.utimes(path.join(stgHome, ".gemini", "antigravity", "brain", "old-session-1"), oldDate, oldDate);
+
+      const docOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(docOut, /Storage\s+:.*conversations:.*1 DBs.*1 brain dirs; 1 session\(s\) older than 60d/);
+
+      // Also detects antigravity-acp storage and skips storage scan during install hot path
+      const acpConvDir = path.join(stgHome, ".gemini", "antigravity-acp", "conversations");
+      await fs.mkdir(acpConvDir, { recursive: true });
+      await fs.writeFile(path.join(acpConvDir, "acp-session.PB"), "y".repeat(2048), "utf8");
+      const docOut2 = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(docOut2, /Storage\s+:.*conversations:.*2 DBs/);
+      const reinstallOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.doesNotMatch(reinstallOut, /^\s*-\s*Storage\s*:/m);
+
+      // Strictly read-only: history files remain untouched
+      assert.equal((await fs.stat(dbFile)).size, 4096);
+      assert.equal(await fs.readFile(trFile, "utf8"), '{"type":"USER_INPUT"}\n');
+    } finally {
+      await fs.rm(stgHome, { recursive: true, force: true });
     }
   });
 });

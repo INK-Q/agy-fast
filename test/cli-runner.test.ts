@@ -393,5 +393,135 @@ describe("agy-fast --cli direct runner", () => {
     const badOutlineFlag = await runCliSubprocess(["outline", "--pattern=foo"], { cwd: tmpDir });
     assert.equal(badOutlineFlag.code, 1);
     assert.match(badOutlineFlag.stderr, /Unknown option '--pattern=foo' for 'quick_outline'/);
+    assert.match(badOutlineFlag.stderr, /Valid flags:/);
+  });
+
+  it("supports --query/-q and --paths aliases on --cli search, --file JSON input, and actionable Valid flags hints", async () => {
+    // 1. --query, -q, and --paths work cleanly on search
+    const aliasRes = await runCliSubprocess(
+      ["search", "--paths=pkg-a", "--query=ONLY_IN_A", "--paths", "src", "-q", "multiply"],
+      { cwd: tmpDir },
+    );
+    assert.equal(aliasRes.code, 0, aliasRes.stderr);
+    assert.match(aliasRes.stdout, /Query 1 \[text\] ONLY_IN_A \(in pkg-a\)/);
+    assert.match(aliasRes.stdout, /Query 2 \[text\] multiply \(in src\)/);
+
+    // 2. --file / --from-file reads JSON payload (including UTF-8 BOM + relative --cwd) and rejects directories / conflicting input flags
+    const editPayloadPath = path.join(tmpDir, "edit-payload.json");
+    const targetFile = path.join(tmpDir, "cli-file-edit.ts");
+    await fs.writeFile(targetFile, "export const v = 1;\n", "utf8");
+    await fs.writeFile(
+      editPayloadPath,
+      `\uFEFF${JSON.stringify({
+        edits: [{ path: "cli-file-edit.ts", hunks: [{ target: "v = 1", replacement: "v = 2" }] }],
+      })}`,
+      "utf8",
+    );
+    const fileEditRes = await runCliSubprocess(
+      ["edit", "--best-effort", "--file", editPayloadPath],
+      { cwd: tmpDir },
+    );
+    assert.equal(fileEditRes.code, 0, fileEditRes.stderr);
+    assert.equal(await fs.readFile(targetFile, "utf8"), "export const v = 2;\n");
+
+    const fromFileSub = path.join(tmpDir, "from-file-sub");
+    await fs.mkdir(fromFileSub, { recursive: true });
+    await fs.writeFile(path.join(fromFileSub, "sub.ts"), "export const s = 1;\n", "utf8");
+    await fs.writeFile(
+      path.join(fromFileSub, "sub-edit.json"),
+      JSON.stringify({
+        edits: [{ path: "sub.ts", hunks: [{ target: "s = 1", replacement: "s = 2" }] }],
+      }),
+      "utf8",
+    );
+    const fromFileRes = await runCliSubprocess(
+      ["edit", "--cwd", "from-file-sub", "--from-file=sub-edit.json"],
+      { cwd: tmpDir },
+    );
+    assert.equal(fromFileRes.code, 0, fromFileRes.stderr);
+    assert.equal(await fs.readFile(path.join(fromFileSub, "sub.ts"), "utf8"), "export const s = 2;\n");
+
+    const dirFileRes = await runCliSubprocess(["edit", "--file", fromFileSub], { cwd: tmpDir });
+    assert.equal(dirFileRes.code, 1);
+    assert.match(dirFileRes.stderr, /not a regular file/);
+    if (process.platform !== "win32") {
+      const devNullRes = await runCliSubprocess(["edit", "--file", "/dev/null"], { cwd: tmpDir });
+      assert.equal(devNullRes.code, 1);
+      assert.match(devNullRes.stderr, /not a regular file/);
+    }
+
+    const conflictRes = await runCliSubprocess(
+      ["edit", "--json", '{"edits":[]}', "--file", editPayloadPath],
+      { cwd: tmpDir },
+    );
+    assert.equal(conflictRes.code, 1);
+    assert.match(conflictRes.stderr, /Cannot combine '--json', '--file'\/'--from-file', and '--stdin'/);
+
+    const conflictStdinRes = await runCliSubprocess(
+      ["edit", "--stdin", "--from-file", editPayloadPath],
+      { cwd: tmpDir, stdin: '{"edits":[]}' },
+    );
+    assert.equal(conflictStdinRes.code, 1);
+    assert.match(conflictStdinRes.stderr, /Cannot combine '--json', '--file'\/'--from-file', and '--stdin'/);
+
+    // 3. Unknown search flag surfaces valid search flags in 1-line hint
+    const badSearchFlag = await runCliSubprocess(
+      ["search", "--symbol", "add"],
+      { cwd: tmpDir },
+    );
+    assert.equal(badSearchFlag.code, 1);
+    assert.match(badSearchFlag.stderr, /Unknown option '--symbol' for 'batch_search'/);
+    assert.match(badSearchFlag.stderr, /Valid flags:.*--text.*--query.*--path.*--paths.*--ignore-case/);
+
+    // 4. Duplicate --file / --from-file and JSON + shorthand/positional mixing fail fast
+    const dupFileRes = await runCliSubprocess(
+      ["edit", "--file", editPayloadPath, "--from-file", editPayloadPath],
+      { cwd: tmpDir },
+    );
+    assert.equal(dupFileRes.code, 1);
+    assert.match(dupFileRes.stderr, /Cannot pass '--file'\/'--from-file' more than once/);
+
+    const mixedShorthandRes = await runCliSubprocess(
+      ["search", "--file", editPayloadPath, "--text", "extra"],
+      { cwd: tmpDir },
+    );
+    assert.equal(mixedShorthandRes.code, 1);
+    assert.match(mixedShorthandRes.stderr, /Cannot combine JSON input/);
+
+    // 5. UTF-16 LE BOM file returns actionable UTF-8 guidance
+    const utf16Path = path.join(tmpDir, "utf16-payload.json");
+    await fs.writeFile(
+      utf16Path,
+      Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('{"edits":[]}', "utf16le")]),
+    );
+    const utf16Res = await runCliSubprocess(["edit", "--file", utf16Path], { cwd: tmpDir });
+    assert.equal(utf16Res.code, 1);
+    assert.match(utf16Res.stderr, /encoded as UTF-16 LE/);
+
+    // 6. In-process relative --cwd resolves both --from-file (including fallback to defaultCwd) and effectiveCwd consistently, and empty jsonInput.cwd does not override defaultCwd
+    const inProcSub = path.join(tmpDir, "inproc-sub");
+    await fs.mkdir(inProcSub, { recursive: true });
+    const inProcTarget = path.join(inProcSub, "inproc.ts");
+    await fs.writeFile(inProcTarget, "export const ip = 1;\n", "utf8");
+    const rootRelPayload = path.join(tmpDir, "root-rel-edit.json");
+    await fs.writeFile(
+      rootRelPayload,
+      JSON.stringify({
+        cwd: "",
+        edits: [{ path: "inproc.ts", hunks: [{ target: "ip = 1", replacement: "ip = 2" }] }],
+      }),
+      "utf8",
+    );
+    const outStream = new PassThrough();
+    const errStream = new PassThrough();
+    const stdinStream = Object.assign(new PassThrough(), { isTTY: true });
+    let errText = "";
+    errStream.on("data", (d) => (errText += d.toString("utf8")));
+    const code = await runAgyFastCli(
+      ["edit", "--cwd", "inproc-sub", "--from-file", "root-rel-edit.json"],
+      { cwd: tmpDir, stdin: stdinStream, stdout: outStream, stderr: errStream },
+    );
+    assert.equal(code, 0, errText);
+    assert.equal(await fs.readFile(inProcTarget, "utf8"), "export const ip = 2;\n");
   });
 });

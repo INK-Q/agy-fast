@@ -18,6 +18,23 @@ var BLOCKING_TOOLS = /* @__PURE__ */ new Set([
   "manage_subagents",
   "wait_for_subagents"
 ]);
+var UI_PROGRESS_TOOLS = /* @__PURE__ */ new Set(["update_focus", "update_steps"]);
+var NETWORK_DISCONNECT_ERROR_RE = /broken pipe|stream (?:was )?interrupted|tls handshake timeout|oauth2\.googleapis\.com\/token[^\n]*eof|stream reading error|connection reset by peer|\beconnreset\b|context deadline exceeded|i\/o timeout|socket hang up|use of closed network connection|\b(?:http2|http\/2)[^\n]*(?:goaway|rst_stream)|(?:stream|connection|http|api|network|request|response|transport|proxy|tls|read|write|client|server)[^\n]*(?:unexpected eof|:\s*eof\b)/i;
+function serializeErrorField(value) {
+  if (typeof value === "string") return value;
+  if (value === void 0 || value === null) return "";
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+function hasNetworkDisconnectError(error, content) {
+  const errStr = serializeErrorField(error).trim();
+  const hasMeaningfulError = errStr.length > 0 && errStr !== "{}" && errStr !== "[]";
+  const target = hasMeaningfulError ? errStr : serializeErrorField(content);
+  return target.length > 0 && NETWORK_DISCONNECT_ERROR_RE.test(target);
+}
 var PLAN_MODE_TOOLS = /* @__PURE__ */ new Set(["enter_plan_mode", "exit_plan_mode"]);
 var PLAN_MODE_NOTICE_RE = /\[plan review(?: due)?\]|Plan mode is (?:on|off):/i;
 var READONLY_SIMPLE_CMDS = /* @__PURE__ */ new Set([
@@ -1062,6 +1079,8 @@ var CLI_CHECK_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--cwd",
   "--max-chars",
   "--json",
+  "--file",
+  "--from-file",
   "--output-mode",
   "--concurrency",
   "--timeout"
@@ -1154,15 +1173,20 @@ var CLI_SEARCH_QUERY_FLAGS = /* @__PURE__ */ new Set([
   "--fuzzy",
   "-f",
   "--git",
-  "--pattern"
+  "--pattern",
+  "--query",
+  "-q"
 ]);
 var CLI_SEARCH_VALUE_FLAGS = /* @__PURE__ */ new Set([
   ...CLI_SEARCH_QUERY_FLAGS,
   "--cwd",
   "--max-chars",
   "--json",
+  "--file",
+  "--from-file",
   "--type",
   "--path",
+  "--paths",
   "-p",
   "--file-type",
   "--glob-filter",
@@ -1176,6 +1200,8 @@ var CLI_EDIT_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--cwd",
   "--max-chars",
   "--json",
+  "--file",
+  "--from-file",
   "--verify",
   "--verify-timeout",
   "--max-verify-chars"
@@ -1184,10 +1210,18 @@ var CLI_SLICE_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--cwd",
   "--max-chars",
   "--json",
+  "--file",
+  "--from-file",
   "--outline",
   "-o"
 ]);
-var CLI_OUTLINE_VALUE_FLAGS = /* @__PURE__ */ new Set(["--cwd", "--max-chars", "--json"]);
+var CLI_OUTLINE_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "--cwd",
+  "--max-chars",
+  "--json",
+  "--file",
+  "--from-file"
+]);
 function countCliLogicalOps(inv, runChecksInfo) {
   const { tool, args } = inv;
   if (tool === "run_checks") {
@@ -1640,10 +1674,14 @@ function analyzeTranscriptSessions(sessions) {
   let contextSum = 0;
   let contextCount = 0;
   let over150kCount = 0;
+  let over300kCount = 0;
   let cacheHitSum = 0;
   let cacheHitCount = 0;
   let turnGapsTotal = 0;
   let turnGapsOver60s = 0;
+  let longSse60sTurns = 0;
+  let longSse120sTurns = 0;
+  let networkErrorCount = 0;
   const cacheMissAttribution = {
     total: 0,
     planModeSwitch: 0,
@@ -1718,6 +1756,9 @@ function analyzeTranscriptSessions(sessions) {
       }
       if (step.type === "ERROR_MESSAGE") {
         betweenCacheError = true;
+        if (hasNetworkDisconnectError(step.error, step.content)) {
+          networkErrorCount += 1;
+        }
         continue;
       }
       if (step.type !== "PLANNER_RESPONSE") continue;
@@ -1754,6 +1795,7 @@ function analyzeTranscriptSessions(sessions) {
         contextSum += ctxTok;
         contextCount += 1;
         if (ctxTok >= 15e4) over150kCount += 1;
+        if (ctxTok >= 3e5) over300kCount += 1;
         if (sessionMediaCount > 0 && ctxTok >= 18e4) {
           multimodalHighCtxTurns += 1;
           if (sessionToolMediaCount > 0) {
@@ -1819,8 +1861,14 @@ function analyzeTranscriptSessions(sessions) {
         betweenCacheSysMsg = false;
         betweenCachePlanNotice = false;
         betweenCacheError = step.status === "ERROR";
+        if (step.status === "ERROR" && hasNetworkDisconnectError(step.error, step.content)) {
+          networkErrorCount += 1;
+        }
       } else if (step.status === "ERROR") {
         betweenCacheError = true;
+        if (hasNetworkDisconnectError(step.error, step.content)) {
+          networkErrorCount += 1;
+        }
       } else {
         flushMissStreak();
         prevCacheCtxTok = null;
@@ -1951,10 +1999,15 @@ function analyzeTranscriptSessions(sessions) {
       const genericTimes = [];
       const genericSteps = [];
       let nextPlannerMs = null;
+      let sawErrorBeforeNextPlanner = false;
       for (let j = i + 1; j < steps.length; j++) {
         const nxt = steps[j];
         if (nxt.type === "USER_INPUT") break;
         if (nxt.type === "SYSTEM_MESSAGE" && calls.length === 0) break;
+        if (nxt.type === "ERROR_MESSAGE") {
+          sawErrorBeforeNextPlanner = true;
+          continue;
+        }
         if (nxt.type === "PLANNER_RESPONSE") {
           nextPlannerMs = parseTimeMs(nxt.created_at);
           break;
@@ -1965,7 +2018,11 @@ function analyzeTranscriptSessions(sessions) {
           if (gt !== null) genericTimes.push(gt);
         }
       }
-      if (agyCallsThisTurn.length > 0) {
+      const hasUiProgressCall = calls.some(
+        (c) => typeof c.name === "string" && UI_PROGRESS_TOOLS.has(c.name)
+      );
+      const uiProgressGenerics = /* @__PURE__ */ new Set();
+      if (agyCallsThisTurn.length > 0 || hasUiProgressCall && genericSteps.length > 0) {
         const callIds = /* @__PURE__ */ new Set();
         for (const c of calls) {
           const cid = getToolCallId(c);
@@ -1991,6 +2048,23 @@ function analyzeTranscriptSessions(sessions) {
           }
         }
         const anyGenericHasToolCallId = anyGenericHasExplicitCallId || anyGenericMatchesCallId;
+        if (hasUiProgressCall && genericSteps.length > 0) {
+          for (let callIdx = 0; callIdx < calls.length; callIdx++) {
+            const call = calls[callIdx];
+            if (!UI_PROGRESS_TOOLS.has(call.name ?? "")) continue;
+            const resStep = pairToolCallResult(
+              step,
+              call,
+              callIdx,
+              calls.length,
+              genericSteps,
+              genericById,
+              genericByIndex,
+              anyGenericHasToolCallId
+            );
+            if (resStep) uiProgressGenerics.add(resStep);
+          }
+        }
         for (const { callIdx, call, fastTool } of agyCallsThisTurn) {
           const resStep = pairToolCallResult(
             step,
@@ -2044,16 +2118,31 @@ function analyzeTranscriptSessions(sessions) {
       let turnActiveSec = 0;
       if (tPlanner !== null && !hasBlockingTool) {
         if (genericTimes.length > 0) {
-          let firstGeneric = genericTimes[0];
+          const execGenericTimes = [];
+          for (const gs of genericSteps) {
+            if (uiProgressGenerics.has(gs)) continue;
+            const gt = parseTimeMs(gs.created_at);
+            if (gt !== null) execGenericTimes.push(gt);
+          }
+          const startAnchorTimes = execGenericTimes.length > 0 ? execGenericTimes : genericTimes;
+          let firstGeneric = startAnchorTimes[0];
+          for (let k = 1; k < startAnchorTimes.length; k++) {
+            const gt = startAnchorTimes[k];
+            if (gt < firstGeneric) firstGeneric = gt;
+          }
           let lastGeneric = genericTimes[0];
           for (let k = 1; k < genericTimes.length; k++) {
             const gt = genericTimes[k];
-            if (gt < firstGeneric) firstGeneric = gt;
             if (gt > lastGeneric) lastGeneric = gt;
           }
           const llmSec = Math.max(0, (firstGeneric - tPlanner) / 1e3);
           const spreadSec = Math.max(0, (lastGeneric - firstGeneric) / 1e3);
           const execSec = nextPlannerMs !== null ? Math.max(0, (nextPlannerMs - lastGeneric) / 1e3) : 0;
+          const sseDurSec = Math.max(0, (lastGeneric - tPlanner) / 1e3);
+          if (sseDurSec <= 600) {
+            if (sseDurSec >= 60) longSse60sTurns += 1;
+            if (sseDurSec >= 120) longSse120sTurns += 1;
+          }
           if (llmSec <= 600) {
             llmTimeSec += llmSec;
             activeTimeSec += llmSec;
@@ -2069,9 +2158,11 @@ function analyzeTranscriptSessions(sessions) {
             activeTimeSec += execSec;
             turnActiveSec += execSec;
           }
-        } else if (nextPlannerMs !== null) {
+        } else if (nextPlannerMs !== null && !sawErrorBeforeNextPlanner && step.status !== "ERROR" && calls.length === 0 && genericSteps.length === 0) {
           const spanSec = Math.max(0, (nextPlannerMs - tPlanner) / 1e3);
           if (spanSec <= 600) {
+            if (spanSec >= 60) longSse60sTurns += 1;
+            if (spanSec >= 120) longSse120sTurns += 1;
             llmTimeSec += spanSec;
             activeTimeSec += spanSec;
             turnActiveSec += spanSec;
@@ -2159,8 +2250,12 @@ function analyzeTranscriptSessions(sessions) {
     multimodalHighCtxToolTurns,
     avgContextTokens: contextCount > 0 ? Math.round(contextSum / contextCount) : 0,
     over150kContextRatio: contextCount > 0 ? over150kCount / contextCount : 0,
+    over300kContextRatio: contextCount > 0 ? over300kCount / contextCount : 0,
     avgCacheHitRate: cacheHitCount > 0 ? cacheHitSum / cacheHitCount : 0,
     over60sGapRatio: turnGapsTotal > 0 ? turnGapsOver60s / turnGapsTotal : 0,
+    longSse60sTurns,
+    longSse120sTurns,
+    networkErrorCount,
     cacheMissAttribution
   };
 }
@@ -2537,8 +2632,11 @@ function formatMetricsMarkdown(m) {
     `| Read-only search shell ratio | ${readonlyShellRatio} (${m.readonlySearchRunCommandCalls}/${m.runCommandCalls}) |`,
     `| Average context size (tokens) | ${m.avgContextTokens.toLocaleString("en-US")} |`,
     `| Turns >= 150k context | ${pct(m.over150kContextRatio)} |`,
+    ...m.over300kContextRatio > 0 ? [`| Turns >= 300k context | ${pct(m.over300kContextRatio)} |`] : [],
     `| Average Prompt Cache hit rate | ${pct(m.avgCacheHitRate)} |`,
     `| Turn gaps > 60s | ${pct(m.over60sGapRatio)} |`,
+    ...m.longSse60sTurns > 0 ? [`| Long SSE turns (>=60s / >=120s) | ${m.longSse60sTurns} / ${m.longSse120sTurns} |`] : [],
+    ...m.networkErrorCount > 0 ? [`| Network/SSE disconnect errors | ${m.networkErrorCount} |`] : [],
     ...formatCacheMissRows(m.cacheMissAttribution),
     `| agy-fast tool calls | ${fastTotal} (search:${m.agyFastToolCalls.batch_search}, edit:${m.agyFastToolCalls.apply_edits}, slice:${m.agyFastToolCalls.read_slices}, outline:${m.agyFastToolCalls.quick_outline ?? 0}, check:${rcTotal}; eager:${m.agyEagerCalls}, lazy:${m.agyLazyCalls}${m.agyCliCalls > 0 ? `, cli:${m.agyCliCalls}` : ""}) |`,
     `| agy-fast health (spills / budget-truncs / max-results / errs / verify-fails) | ${m.mcpSpillCalls} / ${m.agyTruncatedCalls} / ${m.agyMaxResultsCappedCalls} / ${m.agyErrorCalls} / ${m.agyVerifyFailedCalls} |`,
@@ -2596,8 +2694,17 @@ function formatCompareMarkdown(before, after) {
     `| Effective throughput (tok/s) | ${before.effectiveTps.toFixed(1)} | ${after.effectiveTps.toFixed(1)} | ${formatDelta(before.effectiveTps, after.effectiveTps)} |`,
     `| Single-tool turn ratio | ${pct(before.singleToolTurnRatio)} | ${pct(after.singleToolTurnRatio)} | ${formatDelta(before.singleToolTurnRatio, after.singleToolTurnRatio)} |`,
     `| Average context (tokens) | ${before.avgContextTokens} | ${after.avgContextTokens} | ${formatDelta(before.avgContextTokens, after.avgContextTokens)} |`,
+    ...before.over300kContextRatio > 0 || after.over300kContextRatio > 0 ? [
+      `| Turns >= 300k context | ${pct(before.over300kContextRatio)} | ${pct(after.over300kContextRatio)} | ${formatDelta(before.over300kContextRatio, after.over300kContextRatio)} |`
+    ] : [],
     `| Prompt Cache hit rate | ${pct(before.avgCacheHitRate)} | ${pct(after.avgCacheHitRate)} | ${formatDelta(before.avgCacheHitRate, after.avgCacheHitRate)} |`,
     `| Turn gaps > 60s | ${pct(before.over60sGapRatio)} | ${pct(after.over60sGapRatio)} | ${formatDelta(before.over60sGapRatio, after.over60sGapRatio)} |`,
+    ...before.longSse60sTurns > 0 || after.longSse60sTurns > 0 ? [
+      `| Long SSE turns (>=60s / >=120s) | ${before.longSse60sTurns} / ${before.longSse120sTurns} | ${after.longSse60sTurns} / ${after.longSse120sTurns} | ${formatDelta(before.longSse60sTurns, after.longSse60sTurns)} / ${formatDelta(before.longSse120sTurns, after.longSse120sTurns)} |`
+    ] : [],
+    ...before.networkErrorCount > 0 || after.networkErrorCount > 0 ? [
+      `| Network/SSE disconnect errors | ${before.networkErrorCount} | ${after.networkErrorCount} | ${formatDelta(before.networkErrorCount, after.networkErrorCount)} |`
+    ] : [],
     ...before.cacheMissAttribution.total > 0 || after.cacheMissAttribution.total > 0 ? [
       `| Prompt Cache misses (non-compact) | ${before.cacheMissAttribution.total} | ${after.cacheMissAttribution.total} | ${formatDelta(before.cacheMissAttribution.total, after.cacheMissAttribution.total)} |`
     ] : [],
@@ -2646,8 +2753,17 @@ function formatUsageSplitMarkdown(split) {
     `| Redundant same-turn edit_file ratio | ${pct(editRed(overall))} | ${pct(editRed(wo))} | ${pct(editRed(wf))} | ${formatDelta(editRed(wo), editRed(wf))} |`,
     `| Read-only search shell ratio | ${pct(roShell(overall))} | ${pct(roShell(wo))} | ${pct(roShell(wf))} | ${formatDelta(roShell(wo), roShell(wf))} |`,
     `| Average context (tokens) | ${overall.avgContextTokens.toLocaleString("en-US")} | ${wo.avgContextTokens.toLocaleString("en-US")} | ${wf.avgContextTokens.toLocaleString("en-US")} | ${formatDelta(wo.avgContextTokens, wf.avgContextTokens)} |`,
+    ...overall.over300kContextRatio > 0 ? [
+      `| Turns >= 300k context | ${pct(overall.over300kContextRatio)} | ${pct(wo.over300kContextRatio)} | ${pct(wf.over300kContextRatio)} | ${formatDelta(wo.over300kContextRatio, wf.over300kContextRatio)} |`
+    ] : [],
     `| Prompt Cache hit rate | ${pct(overall.avgCacheHitRate)} | ${pct(wo.avgCacheHitRate)} | ${pct(wf.avgCacheHitRate)} | ${formatDelta(wo.avgCacheHitRate, wf.avgCacheHitRate)} |`,
     `| Turn gaps > 60s | ${pct(overall.over60sGapRatio)} | ${pct(wo.over60sGapRatio)} | ${pct(wf.over60sGapRatio)} | ${formatDelta(wo.over60sGapRatio, wf.over60sGapRatio)} |`,
+    ...overall.longSse60sTurns > 0 ? [
+      `| Long SSE turns (>=60s / >=120s) | ${overall.longSse60sTurns} / ${overall.longSse120sTurns} | ${wo.longSse60sTurns} / ${wo.longSse120sTurns} | ${wf.longSse60sTurns} / ${wf.longSse120sTurns} | - |`
+    ] : [],
+    ...overall.networkErrorCount > 0 ? [
+      `| Network/SSE disconnect errors | ${overall.networkErrorCount} | ${wo.networkErrorCount} | ${wf.networkErrorCount} | - |`
+    ] : [],
     ...overall.cacheMissAttribution.total > 0 ? [
       `| Prompt Cache misses (non-compact) | ${overall.cacheMissAttribution.total} | ${wo.cacheMissAttribution.total} | ${wf.cacheMissAttribution.total} | ${formatDelta(wo.cacheMissAttribution.total, wf.cacheMissAttribution.total)} |`
     ] : [],

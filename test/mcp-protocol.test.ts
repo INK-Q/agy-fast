@@ -385,6 +385,8 @@ describe("MCP Stdio Server end-to-end", () => {
         );
       }
       const applyTool = tools.find((t) => t.name === "apply_edits")!;
+      assert.match(applyTool.description, /One edits entry per file/);
+      assert.match(applyTool.description, /Omit line bounds for a unique target/);
       assert.deepEqual(
         (applyTool.inputSchema as { properties?: Record<string, unknown> }).properties?.diff,
         { type: "boolean" },
@@ -1657,5 +1659,82 @@ describe("MCP Stdio Server end-to-end", () => {
     // 5. Programmatic createAgyFastServer({ tools }) validates empty/unknown entries
     assert.throws(() => createAgyFastServer({ tools: [] }), /empty/i);
     assert.throws(() => createAgyFastServer({ tools: ["bogus" as never] }), /Unknown tool/i);
+  });
+
+  it("allows omitted cwd without roots/list when every target path is explicitly absolute, while still blocking relative paths and global scans", async () => {
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-abs-target-"));
+    const proj = path.join(fakeHome, "proj");
+    try {
+      await fs.mkdir(proj, { recursive: true });
+      const appFile = path.join(proj, "app.ts");
+      const editFile = path.join(proj, "edit.ts");
+      await fs.writeFile(appFile, "export function absTargetFn() {\n  return 1;\n}\n", "utf8");
+      await fs.writeFile(editFile, "export function editableFn() {\n  return 1;\n}\n", "utf8");
+
+      const runInHome = (msgs: unknown[]): Promise<{ code: number | null; stdout: string; stderr: string }> =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [MCP_SERVER_SCRIPT], {
+            cwd: fakeHome,
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            env: buildCleanServerEnv({ HOME: fakeHome, USERPROFILE: fakeHome }),
+          });
+          let stdout = "";
+          let stderr = "";
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            reject(new Error("MCP server test timed out"));
+          }, 10_000);
+          timer.unref();
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          child.on("close", (code) => {
+            clearTimeout(timer);
+            resolve({ code, stdout, stderr });
+          });
+          for (const m of msgs) child.stdin.write(`${JSON.stringify(m)}\n`);
+          child.stdin.end();
+        });
+
+      const res = await runInHome([
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "no-roots-host", version: "1.0.0" } },
+        },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        // Explicit absolute targets succeed even without cwd/roots (separate editFile avoids read/write concurrency race)
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "quick_outline", arguments: { files: [appFile] } } },
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "read_slices", arguments: { lineRanges: [`${appFile}:1-2, 3-3`], slices: [`${appFile}:1-1`] } } },
+        { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "batch_search", arguments: { queries: [{ type: "text", pattern: "absTargetFn", path: proj }] } } },
+        { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "apply_edits", arguments: { verify: "   ", edits: [{ path: editFile, hunks: [{ target: "return 1;", replacement: "return 2;" }] }] } } },
+        { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "run_checks", arguments: { commands: [{ command: `${JSON.stringify(process.execPath)} -e "console.log('ABS_OK')"`, cwd: proj }] } } },
+        // Mixed relative + absolute, or apply_edits with string verify without cwd, MUST still fail fast
+        { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "quick_outline", arguments: { paths: [appFile, "rel.ts"] } } },
+        { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "apply_edits", arguments: { edits: [{ path: editFile, hunks: [{ target: "return 2;", replacement: "return 3;" }] }], verify: "echo hi" } } },
+      ]);
+      assert.equal(res.code, 0, res.stderr);
+      const lines = res.stdout.trim().split("\n").map((l) => JSON.parse(l) as { id?: number; result?: { isError?: boolean; content?: Array<{ text?: string }> } });
+      for (const id of [2, 3, 4, 5, 6]) {
+        const r = lines.find((l) => l.id === id);
+        assert.equal(r?.result?.isError, false, `Expected call id=${id} to succeed: ${r?.result?.content?.[0]?.text}`);
+      }
+      assert.match(lines.find((l) => l.id === 2)?.result?.content?.[0]?.text ?? "", /absTargetFn/);
+      assert.match(lines.find((l) => l.id === 3)?.result?.content?.[0]?.text ?? "", /return 1;/);
+      assert.match(lines.find((l) => l.id === 4)?.result?.content?.[0]?.text ?? "", /absTargetFn/);
+      assert.match(await fs.readFile(editFile, "utf8"), /return 2;/);
+      for (const id of [7, 8]) {
+        const r = lines.find((l) => l.id === id);
+        assert.equal(r?.result?.isError, true, `Expected call id=${id} to fail fast`);
+        assert.match(r?.result?.content?.[0]?.text ?? "", /'cwd' is required/i);
+      }
+    } finally {
+      await fs.rm(fakeHome, { recursive: true, force: true });
+    }
   });
 });
