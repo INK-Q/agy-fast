@@ -1209,7 +1209,7 @@ describe("read_slices", () => {
     assert.match(corrupted.text, /Validation failed/);
   });
 
-  it("strips UTF-8 BOM cleanly on line-1 TS/JSON/YAML outlines and slices, and reports clear UTF-16 diagnostics", async () => {
+  it("strips UTF-8 BOM cleanly on line-1 TS/JSON/YAML outlines and slices, decodes UTF-16 LE/BE, and keeps UTF-32 binary errors", async () => {
     const bomDir = path.join(tmpDir, "bom-utf16");
     await fs.mkdir(bomDir, { recursive: true });
 
@@ -1247,7 +1247,7 @@ describe("read_slices", () => {
     assert.match(bomRes.text, /L1-L3 \[key\] services/);
     assert.ok(!bomRes.text.includes("\uFEFF"), "Slices must not leak invisible UTF-8 BOM");
 
-    // UTF-16 LE and UTF-16 BE files produce an actionable UTF-16 diagnostic instead of generic binary error
+    // BOM-marked UTF-16 LE and BE files are decoded for read-only outlines (writes still reject them)
     const utf16LeBuf = Buffer.concat([
       Buffer.from([0xff, 0xfe]),
       Buffer.from("export const ok = true;\r\n", "utf16le"),
@@ -1267,8 +1267,9 @@ describe("read_slices", () => {
       outlines: ["le.ps1", "be.rc", "u32.txt"],
     });
     assert.equal(encRes.isError, false);
-    assert.match(encRes.text, /le\.ps1\nERROR: UTF-16 encoded file is not supported \(convert to UTF-8 first\): .*\[UTF-16 LE\]/);
-    assert.match(encRes.text, /be\.rc\nERROR: UTF-16 encoded file is not supported \(convert to UTF-8 first\): .*\[UTF-16 BE\]/);
+    assert.doesNotMatch(encRes.text, /UTF-16 encoded file is not supported/);
+    assert.match(encRes.text, /## Outline: le\.ps1 \(2 lines\)/);
+    assert.match(encRes.text, /## Outline: be\.rc \(2 lines\)/);
     assert.match(encRes.text, /u32\.txt\nERROR: Binary file cannot be read as text:/);
   });
 
@@ -1526,6 +1527,54 @@ describe("read_slices", () => {
       assert.match(outRes.text, /\[function\] pep701_route \(route GET \/pep701-items\)/);
     } finally {
       await fs.rm(pyDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads BOM-marked UTF-16 LE/BE files (e.g. Windows PowerShell 5.1 `>` output) in outlines and slices", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-utf16-"));
+    try {
+      const py = "def 计算总价(items):\r\n    return sum(items)\r\n\r\nclass Order:\r\n    def total(self):\r\n        return 1\r\n";
+      const le = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(py, "utf16le")]);
+      const beBody = Buffer.from("alpha\r\nWARN: low memory\r\nomega\r\n", "utf16le").swap16();
+      await fs.writeFile(path.join(dir, "u16le.py"), le);
+      await fs.writeFile(path.join(dir, "build.log"), Buffer.concat([Buffer.from([0xfe, 0xff]), beBody]));
+
+      const res = await runReadSlices({
+        cwd: dir,
+        outlines: ["u16le.py"],
+        lineRanges: ["u16le.py:1-2", "build.log:2-2"],
+      });
+      assert.equal(res.isError, false);
+      assert.doesNotMatch(res.text, /UTF-16 encoded file is not supported/);
+      assert.match(res.text, /## Outline: u16le\.py \(7 lines\)/);
+      assert.match(res.text, /L4-L6 \[class\] Order/);
+      assert.match(res.text, /1: def 计算总价\(items\):/);
+      assert.match(res.text, /2: WARN: low memory/);
+
+      const outline = await runQuickOutline({ cwd: dir, paths: ["u16le.py"] });
+      assert.match(outline.text, /\[method\] total/);
+
+      // Only the file BOM is removed: a leading U+FEFF in the content itself survives.
+      await fs.writeFile(
+        path.join(dir, "feff.txt"),
+        Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("﻿keep\r\n", "utf16le")]),
+      );
+      // BOM-only file, odd payload length, lone surrogate, and BOM-prefixed binary (decoded NUL).
+      await fs.writeFile(path.join(dir, "bom-only.txt"), Buffer.from([0xff, 0xfe]));
+      await fs.writeFile(path.join(dir, "odd.txt"), Buffer.from([0xff, 0xfe, 0x41, 0x00, 0x42]));
+      await fs.writeFile(path.join(dir, "lone.txt"), Buffer.from([0xff, 0xfe, 0x00, 0xd8, 0x41, 0x00]));
+      await fs.writeFile(path.join(dir, "bin.dat"), Buffer.from([0xff, 0xfe, 0x41, 0x00, 0x00, 0x00, 0x42, 0x00]));
+      const edge = await runReadSlices({
+        cwd: dir,
+        lineRanges: ["feff.txt:1-1", "bom-only.txt:1-1", "odd.txt:1-1", "lone.txt:1-1", "bin.dat:1-1"],
+      });
+      assert.match(edge.text, /1: ﻿keep/);
+      assert.match(edge.text, /## Slice: bom-only\.txt \(1 lines\)/);
+      assert.match(edge.text, /odd\.txt\nERROR: Malformed UTF-16 file cannot be read as text: .*\[UTF-16 LE\]/);
+      assert.match(edge.text, /lone\.txt\nERROR: Malformed UTF-16 file cannot be read as text: .*\[UTF-16 LE\]/);
+      assert.match(edge.text, /bin\.dat\nERROR: Binary file cannot be read as text:/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
     }
   });
 });

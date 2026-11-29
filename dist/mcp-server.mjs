@@ -1024,7 +1024,22 @@ function detectUtf16Bom(buf) {
   }
   return null;
 }
-async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024) {
+var LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+function decodeUtf16Payload(payload, bom, filePath) {
+  if (payload.length % 2 !== 0) {
+    throw new Error(`Malformed UTF-16 file cannot be read as text: ${filePath} [${bom}]`);
+  }
+  const le = bom === "UTF-16 LE" ? payload : Buffer.from(payload).swap16();
+  const text = le.toString("utf16le");
+  if (text.includes("\0")) {
+    throw new Error(`Binary file cannot be read as text: ${filePath}`);
+  }
+  if (LONE_SURROGATE_RE.test(text)) {
+    throw new Error(`Malformed UTF-16 file cannot be read as text: ${filePath} [${bom}]`);
+  }
+  return text;
+}
+async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024, options = {}) {
   const stat = await fs.stat(filePath);
   if (!stat.isFile()) {
     throw new Error(`Not a regular file: ${filePath}`);
@@ -1036,16 +1051,16 @@ async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024) {
   }
   const buf = await fs.readFile(filePath);
   const utf16Bom = detectUtf16Bom(buf);
-  if (utf16Bom) {
+  if (utf16Bom && !options.decodeUtf16) {
     throw new Error(
       `UTF-16 encoded file is not supported (convert to UTF-8 first): ${filePath} [${utf16Bom}]`
     );
   }
-  if (isLikelyBinary(buf)) {
+  if (!utf16Bom && isLikelyBinary(buf)) {
     throw new Error(`Binary file cannot be read as text: ${filePath}`);
   }
-  const hasBom = hasUtf8Bom(buf);
-  const rawContent = (hasBom ? buf.subarray(3) : buf).toString("utf8");
+  const hasBom = !utf16Bom && hasUtf8Bom(buf);
+  const rawContent = utf16Bom ? decodeUtf16Payload(buf.subarray(2), utf16Bom, filePath) : (hasBom ? buf.subarray(3) : buf).toString("utf8");
   let crlfCount = 0;
   let lfOnlyCount = 0;
   for (let i = 0; i < rawContent.length; i++) {
@@ -9656,7 +9671,7 @@ async function runReadSlices(input) {
   async function loadLines(absPath) {
     const cached = fileCache.get(absPath);
     if (cached) return cached;
-    const data = await readTextFile(absPath);
+    const data = await readTextFile(absPath, void 0, { decodeUtf16: true });
     const lines = data.content.replace(/\r\n/g, "\n").split("\n");
     const entry = { lines, size: data.size };
     fileCache.set(absPath, entry);

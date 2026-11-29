@@ -3558,7 +3558,7 @@ export async function runReadSlices(
   async function loadLines(absPath: string): Promise<{ lines: string[]; size: number }> {
     const cached = fileCache.get(absPath);
     if (cached) return cached;
-    const data = await readTextFile(absPath);
+    const data = await readTextFile(absPath, undefined, { decodeUtf16: true });
     const lines = data.content.replace(/\r\n/g, "\n").split("\n");
     const entry = { lines, size: data.size };
     fileCache.set(absPath, entry);
