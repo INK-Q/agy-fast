@@ -11,6 +11,7 @@ import {
 import {
   execBinaryAsync,
   isRipgrepAvailable,
+  resolveRipgrepBinary,
   withNonInteractiveGitEnv,
   type ExecResult,
 } from "../utils/exec-utils.js";
@@ -656,6 +657,7 @@ async function runTextOrRegexWithRg(
     }
   }
 
+  const rgBin = resolveRipgrepBinary() ?? "rg";
   let rgTimedOut = false;
   const runRg = async (
     runArgs: string[],
@@ -674,7 +676,7 @@ async function runTextOrRegexWithRg(
         truncated: false,
       };
     }
-    const res = await execBinaryAsync("rg", runArgs, {
+    const res = await execBinaryAsync(rgBin, runArgs, {
       cwd: baseCwd,
       timeoutMs: Math.max(250, Math.min(15_000, remainingMs)),
       maxOutputBytes: 2 * 1024 * 1024,
