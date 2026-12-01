@@ -3,11 +3,11 @@
 
 
 // src/cli-runner.ts
-import { promises as fs6 } from "node:fs";
+import { promises as fs7 } from "node:fs";
 
 // src/tools/apply-edits.ts
 import { isUtf8 } from "node:buffer";
-import { promises as fs3 } from "node:fs";
+import { promises as fs4 } from "node:fs";
 import path4 from "node:path";
 
 // src/utils/arg-validation.ts
@@ -116,6 +116,7 @@ function formatCorruptedArrayError(options) {
 
 // src/utils/exec-utils.ts
 import { spawn, spawnSync } from "node:child_process";
+import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -300,14 +301,46 @@ var EXPLICIT_POWERSHELL_INVOCATION_RE = /^\s*(?:["']?)(?:pwsh|powershell)(?:\.ex
 var PS_NON_INVOCATION_TAIL_RE = /^(?:[|;&+}=),*?]|(?:[1-6*])?>|-(?:c|i)?(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|replace|split|join|in|notin|contains|notcontains|is|isnot|as|and|or|xor|shl|shr|band|bor|bxor)\b|-f\b|$)/i;
 var PS_UTF8_PREFIX = "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}; $OutputEncoding = [System.Text.UTF8Encoding]::new($false);";
 var WINDOWS_PS_WRAPPER_BIN_RE = /^(?:"(?:pwsh|powershell)(?:\.exe)?"|'(?:pwsh|powershell)(?:\.exe)?'|(?:pwsh|powershell)(?:\.exe)?)(?=\s)/i;
-var WINDOWS_PS_BENIGN_FLAGS = /* @__PURE__ */ new Set([
-  "-noprofile",
-  "-nop",
-  "-noninteractive",
-  "-noni",
-  "-nologo",
-  "-nol"
-]);
+function isPowerShellFlagPrefix(flag, canonicalLower, minLength) {
+  const lower = flag.toLowerCase();
+  return lower.length >= minLength && canonicalLower.startsWith(lower);
+}
+function isNoLogoFlag(flag) {
+  return isPowerShellFlagPrefix(flag, "-nologo", 4);
+}
+function isNoProfileFlag(flag) {
+  return isPowerShellFlagPrefix(flag, "-noprofile", 4);
+}
+function isNonInteractiveFlag(flag) {
+  return isPowerShellFlagPrefix(flag, "-noninteractive", 5);
+}
+function isBenignWindowsPowerShellFlag(flag) {
+  return isNoLogoFlag(flag) || isNoProfileFlag(flag) || isNonInteractiveFlag(flag);
+}
+function isExecutionPolicyFlag(flag) {
+  const lower = flag.toLowerCase();
+  return lower === "-ep" || isPowerShellFlagPrefix(flag, "-executionpolicy", 3);
+}
+function mergeWindowsPowerShellFlags(extraFlags) {
+  const merged = [...extraFlags];
+  let hasNoLogo = false;
+  let hasNoProfile = false;
+  let hasNonInteractive = false;
+  for (let i = 0; i < extraFlags.length; i++) {
+    const flag = extraFlags[i];
+    if (isExecutionPolicyFlag(flag)) {
+      i++;
+      continue;
+    }
+    if (isNoLogoFlag(flag)) hasNoLogo = true;
+    else if (isNoProfileFlag(flag)) hasNoProfile = true;
+    else if (isNonInteractiveFlag(flag)) hasNonInteractive = true;
+  }
+  if (!hasNoLogo) merged.push("-NoLogo");
+  if (!hasNoProfile) merged.push("-NoProfile");
+  if (!hasNonInteractive) merged.push("-NonInteractive");
+  return merged;
+}
 var WINDOWS_UNWRAP_SAFE_BINS = /* @__PURE__ */ new Set([
   "git",
   "rg",
@@ -385,7 +418,7 @@ function unwrapTrivialWindowsPowerShellCommand(command) {
       sawCommandFlag = true;
       break;
     }
-    if (!WINDOWS_PS_BENIGN_FLAGS.has(lower)) {
+    if (!isBenignWindowsPowerShellFlag(tok)) {
       return command;
     }
   }
@@ -545,7 +578,7 @@ function extractExplicitWindowsPowerShellInvocation(command) {
       sawCommandFlag = true;
       break;
     }
-    if (!WINDOWS_PS_BENIGN_FLAGS.has(lower)) {
+    if (!isBenignWindowsPowerShellFlag(tok)) {
       return null;
     }
   }
@@ -624,21 +657,27 @@ function stripQuotedSpans(command, stripDoubleQuotes) {
   }
   return out;
 }
+function hasEmbeddedNewline(command) {
+  return /[\r\n]/.test(command.trim());
+}
 function needsPowerShellOnWindows(command) {
-  if (!command || EXPLICIT_POWERSHELL_INVOCATION_RE.test(command)) {
+  const trimmed = command.trim();
+  if (!trimmed || EXPLICIT_POWERSHELL_INVOCATION_RE.test(trimmed)) {
     return false;
   }
-  const withoutSingle = stripQuotedSpans(command, false);
+  const withoutSingle = stripQuotedSpans(trimmed, false);
   if (WINDOWS_PS_DOUBLE_QUOTABLE_VAR_RE.test(withoutSingle)) {
     return true;
   }
-  const unquoted = stripQuotedSpans(command, true);
-  return WINDOWS_PS_UNQUOTED_SYNTAX_RE.test(unquoted) || WINDOWS_PS_CMDLET_RE.test(unquoted) || hasPowerShellSemicolonChaining(command, withoutSingle, unquoted);
+  const unquoted = stripQuotedSpans(trimmed, true);
+  return WINDOWS_PS_UNQUOTED_SYNTAX_RE.test(unquoted) || WINDOWS_PS_CMDLET_RE.test(unquoted) || hasPowerShellSemicolonChaining(trimmed, withoutSingle, unquoted);
 }
-function formatPowerShellCommand(command) {
-  const trimmed = command.trim();
+function formatSinglePowerShellLine(line) {
+  const leadMatch = /^([ \t]*)/.exec(line);
+  const indent = leadMatch?.[1] ?? "";
+  const trimmed = line.slice(indent.length);
   if (!trimmed || trimmed[0] !== '"' && trimmed[0] !== "'") {
-    return command;
+    return line;
   }
   const quote = trimmed[0];
   let idx = 1;
@@ -653,21 +692,797 @@ function formatPowerShellCommand(command) {
         continue;
       }
       const afterQuote = trimmed.slice(idx + 1);
+      if (!/^[ \t]+/.test(afterQuote)) {
+        return line;
+      }
       const rest = afterQuote.replace(/^[ \t]+/, "");
-      if (rest.length === afterQuote.length || !rest || /^[\r\n]/.test(rest)) {
-        return command;
+      if (rest && !/^[\r\n]/.test(rest) && !PS_NON_INVOCATION_TAIL_RE.test(rest)) {
+        return `${indent}& ${trimmed}`;
       }
-      if (!PS_NON_INVOCATION_TAIL_RE.test(rest)) {
-        return `& ${trimmed}`;
-      }
-      return command;
+      return line;
     }
     idx++;
   }
-  return command;
+  return line;
+}
+function advancePowerShellQuoteState(line, state) {
+  if (state.hereQuote) {
+    const closeMarker = state.hereQuote === '"' ? '"@' : "'@";
+    if (line.startsWith(closeMarker) && line.slice(2).trim() === "") {
+      state.hereQuote = null;
+    }
+    return;
+  }
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    const next = line[i + 1];
+    if (state.inBlockComment) {
+      if (ch === "#" && next === ">") {
+        state.inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (state.quote === "'") {
+      if (ch === "'") {
+        if (next === "'") i++;
+        else state.quote = null;
+      }
+      continue;
+    }
+    if (state.quote === '"') {
+      if (ch === "`" && next !== void 0) {
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        if (next === '"') i++;
+        else state.quote = null;
+      }
+      continue;
+    }
+    if (ch === "<" && next === "#") {
+      state.inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "#") break;
+    if (ch === "@" && (next === '"' || next === "'") && line.slice(i + 2).trim() === "") {
+      state.hereQuote = next;
+      return;
+    }
+    if (ch === "'" || ch === '"') {
+      state.quote = ch;
+    }
+  }
+}
+function formatPowerShellCommand(command) {
+  if (!/[\r\n]/.test(command)) {
+    const trimmed = command.trim();
+    if (!trimmed || trimmed[0] !== '"' && trimmed[0] !== "'") {
+      return command;
+    }
+    const formatted = formatSinglePowerShellLine(trimmed);
+    return formatted === trimmed ? command : formatted;
+  }
+  const parts = command.split(/(\r\n|\n|\r)/);
+  const state = {
+    quote: null,
+    hereQuote: null,
+    inBlockComment: false
+  };
+  let changed = false;
+  const outParts = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i] ?? "";
+    const sep = parts[i + 1] ?? "";
+    const formatted = state.quote === null && state.hereQuote === null && !state.inBlockComment ? formatSinglePowerShellLine(line) : line;
+    if (formatted !== line) changed = true;
+    outParts.push(formatted, sep);
+    advancePowerShellQuoteState(line, state);
+  }
+  return changed ? outParts.join("") : command;
+}
+var PS_FAIL_FAST_STMT_CHECK = "$__agyOk = $?; $__agyCode = $LASTEXITCODE; if ($__agyCode -and $__agyCode -ne 0) { exit $__agyCode }; if (-not $__agyOk -and $null -eq $__agyCode) { exit 1 }; $global:LASTEXITCODE = $null";
+var PS_LINE_CONTINUATION_TAIL_RE = /(?:`|\||,|&&|\|\||[{(=]|(?<!\+)\+)\s*$/;
+var PS_NEXT_BLOCK_CONT_RE = /^\s*(?:[{}|]|else\b|elseif\b|catch\b|finally\b)/i;
+function peekNextNonCommentPowerShellLine(lines, startIndex) {
+  let inBlockComment = false;
+  for (let k = startIndex; k < lines.length; k++) {
+    const raw = lines[k];
+    let code = "";
+    for (let j = 0; j < raw.length; j++) {
+      const ch = raw[j];
+      const next = raw[j + 1];
+      if (inBlockComment) {
+        if (ch === "#" && next === ">") {
+          inBlockComment = false;
+          j++;
+        }
+        continue;
+      }
+      if (ch === "<" && next === "#") {
+        inBlockComment = true;
+        j++;
+        continue;
+      }
+      if (ch === "#") break;
+      code += ch;
+    }
+    const trimmed = code.trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+function wrapMultilinePowerShellFailFast(script) {
+  const lines = script.split(/\r?\n/);
+  const state = {
+    quote: null,
+    hereQuote: null,
+    inBlockComment: false
+  };
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let hasPendingCodeBeforeBlockComment = false;
+  const out = ["$global:LASTEXITCODE = $null"];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const wasInMultilineToken = state.quote !== null || state.hereQuote !== null;
+    out.push(line);
+    if (state.hereQuote) {
+      advancePowerShellQuoteState(line, state);
+      continue;
+    }
+    let codePart = "";
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      const next = line[j + 1];
+      if (state.inBlockComment) {
+        if (ch === "#" && next === ">") {
+          state.inBlockComment = false;
+          j++;
+        }
+        continue;
+      }
+      if (state.quote === "'") {
+        if (ch === "'") {
+          if (next === "'") j++;
+          else state.quote = null;
+        }
+        continue;
+      }
+      if (state.quote === '"') {
+        if (ch === "`" && next !== void 0) {
+          j++;
+          continue;
+        }
+        if (ch === '"') {
+          if (next === '"') j++;
+          else state.quote = null;
+        }
+        continue;
+      }
+      if (ch === "<" && next === "#") {
+        state.inBlockComment = true;
+        j++;
+        continue;
+      }
+      if (ch === "#") break;
+      if (ch === "@" && (next === '"' || next === "'") && line.slice(j + 2).trim() === "") {
+        state.hereQuote = next;
+        break;
+      }
+      if (ch === "'" || ch === '"') {
+        state.quote = ch;
+        codePart += " __STR__ ";
+        continue;
+      }
+      if (ch === "{") braceDepth++;
+      else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+      else if (ch === "(") parenDepth++;
+      else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+      else if (ch === "[") bracketDepth++;
+      else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+      codePart += ch;
+    }
+    const trimmedCode = codePart.trim();
+    if (state.inBlockComment) {
+      if (trimmedCode && !PS_LINE_CONTINUATION_TAIL_RE.test(trimmedCode)) {
+        hasPendingCodeBeforeBlockComment = true;
+      }
+      continue;
+    }
+    const hadPendingCode = hasPendingCodeBeforeBlockComment;
+    if (hadPendingCode) {
+      hasPendingCodeBeforeBlockComment = false;
+    }
+    if (!trimmedCode && !wasInMultilineToken && !hadPendingCode) continue;
+    if (state.quote !== null || state.hereQuote !== null || braceDepth > 0 || parenDepth > 0 || bracketDepth > 0) {
+      continue;
+    }
+    if (trimmedCode && PS_LINE_CONTINUATION_TAIL_RE.test(trimmedCode)) continue;
+    const nextNonEmpty = peekNextNonCommentPowerShellLine(lines, i + 1);
+    if (nextNonEmpty && PS_NEXT_BLOCK_CONT_RE.test(nextNonEmpty)) continue;
+    out.push(PS_FAIL_FAST_STMT_CHECK);
+  }
+  return out.join("\n");
 }
 function buildPowerShellUtf8Command(command) {
+  const trimmed = command.trim();
+  if (hasEmbeddedNewline(trimmed)) {
+    const formatted = formatPowerShellCommand(trimmed);
+    return `${PS_UTF8_PREFIX}
+${wrapMultilinePowerShellFailFast(formatted)}`;
+  }
   return `${PS_UTF8_PREFIX} ${formatPowerShellCommand(command)}`;
+}
+function encodePowerShellCommand(script) {
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+var MAX_PS_ENCODED_COMMAND_CHARS = 28e3;
+function parseExplicitMultilinePowerShell(command) {
+  const trimmed = command.trim();
+  if (!hasEmbeddedNewline(trimmed)) return null;
+  const binMatch = WINDOWS_PS_WRAPPER_BIN_RE.exec(trimmed);
+  if (!binMatch) return null;
+  const rawBin = binMatch[0].trim();
+  const bin = rawBin.startsWith('"') && rawBin.endsWith('"') || rawBin.startsWith("'") && rawBin.endsWith("'") ? rawBin.slice(1, -1) : rawBin;
+  let rest = trimmed.slice(binMatch[0].length);
+  const flags = [];
+  let sawCommandFlag = false;
+  while (true) {
+    rest = rest.replace(/^[ \t]+/, "");
+    if (!rest || rest[0] === "\r" || rest[0] === "\n") return null;
+    const tokMatch = /^(\S+)/.exec(rest);
+    if (!tokMatch) return null;
+    const tok = tokMatch[1];
+    const lower = tok.toLowerCase();
+    rest = rest.slice(tok.length);
+    if (lower === "-command" || lower === "-c") {
+      if (!/^[ \t]/.test(rest)) return null;
+      sawCommandFlag = true;
+      break;
+    }
+    if (isBenignWindowsPowerShellFlag(tok)) {
+      flags.push(tok);
+      continue;
+    }
+    if (isExecutionPolicyFlag(tok)) {
+      rest = rest.replace(/^[ \t]+/, "");
+      if (!rest || rest[0] === "\r" || rest[0] === "\n") return null;
+      const valMatch = /^(\S+)/.exec(rest);
+      if (!valMatch) return null;
+      flags.push(tok, valMatch[1]);
+      rest = rest.slice(valMatch[1].length);
+      continue;
+    }
+    return null;
+  }
+  if (!sawCommandFlag) return null;
+  const payload = rest.replace(/^[ \t]+/, "");
+  if (!payload || payload[0] !== '"' && payload[0] !== "'") return null;
+  const quote = payload[0];
+  let idx = 1;
+  let closedAt = -1;
+  let script = "";
+  if (quote === "'") {
+    while (idx < payload.length) {
+      if (payload[idx] === "'") {
+        if (payload[idx + 1] === "'") {
+          script += "'";
+          idx += 2;
+          continue;
+        }
+        closedAt = idx;
+        break;
+      }
+      script += payload[idx];
+      idx++;
+    }
+  } else {
+    while (idx < payload.length) {
+      if (payload[idx] === "\\") {
+        let bs = 0;
+        while (idx + bs < payload.length && payload[idx + bs] === "\\") bs++;
+        if (payload[idx + bs] === '"') {
+          script += "\\".repeat(Math.floor(bs / 2));
+          if (bs % 2 === 1) {
+            script += '"';
+            idx += bs + 1;
+            continue;
+          }
+          if (payload[idx + bs + 1] === '"') {
+            script += '"';
+            idx += bs + 2;
+            continue;
+          }
+          closedAt = idx + bs;
+          break;
+        }
+        script += "\\".repeat(bs);
+        idx += bs;
+        continue;
+      }
+      if (payload[idx] === "`") {
+        let bt = 0;
+        while (idx + bt < payload.length && payload[idx + bt] === "`") bt++;
+        if (payload[idx + bt] === '"' && bt % 2 === 1) {
+          script += `${"`".repeat(bt)}"`;
+          idx += bt + 1;
+          continue;
+        }
+        script += "`".repeat(bt);
+        idx += bt;
+        continue;
+      }
+      if (payload[idx] === '"') {
+        if (payload[idx + 1] === '"') {
+          script += '"';
+          idx += 2;
+          continue;
+        }
+        closedAt = idx;
+        break;
+      }
+      script += payload[idx];
+      idx++;
+    }
+  }
+  if (closedAt !== payload.length - 1 || !script.trim()) return null;
+  return { bin, flags, script };
+}
+function hasNewlineInsideQuotes(command) {
+  let quote = null;
+  let atLineStart = true;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote === "'") {
+      if (ch === "\n" || ch === "\r") return true;
+      if (ch === "'") {
+        if (command[i + 1] === "'") i++;
+        else quote = null;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\n" || ch === "\r") return true;
+      if (ch === "\\") {
+        let bs = 0;
+        while (i + bs < command.length && command[i + bs] === "\\") bs++;
+        if (command[i + bs] === '"') {
+          i += bs;
+          if (bs % 2 === 0) quote = null;
+          continue;
+        }
+        i += bs - 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r") {
+      atLineStart = true;
+      continue;
+    }
+    if (atLineStart) {
+      if (ch === " " || ch === "	") continue;
+      atLineStart = false;
+      const rest = command.slice(i);
+      if (rest.startsWith("::") || /^@?rem(?:\s|$)/i.test(rest)) {
+        while (i < command.length && command[i] !== "\n" && command[i] !== "\r") {
+          i++;
+        }
+        i--;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      quote = '"';
+      continue;
+    }
+    if (ch === "'") {
+      const prev = i > 0 ? command[i - 1] : "";
+      if ((i === 0 || /[\s=]/.test(prev)) && command.indexOf("'", i + 1) !== -1) {
+        quote = "'";
+      }
+    }
+  }
+  return false;
+}
+var WINDOWS_CMD_BUILTINS = /* @__PURE__ */ new Set([
+  "assoc",
+  "break",
+  "call",
+  "cd",
+  "chdir",
+  "cls",
+  "color",
+  "copy",
+  "date",
+  "del",
+  "dir",
+  "echo",
+  "endlocal",
+  "erase",
+  "exit",
+  "for",
+  "ftype",
+  "goto",
+  "if",
+  "md",
+  "mkdir",
+  "mklink",
+  "move",
+  "path",
+  "pause",
+  "popd",
+  "prompt",
+  "pushd",
+  "rd",
+  "rem",
+  "ren",
+  "rename",
+  "rmdir",
+  "set",
+  "setlocal",
+  "shift",
+  "start",
+  "time",
+  "title",
+  "type",
+  "ver",
+  "verify",
+  "vol"
+]);
+var DIRECT_FORBIDDEN_UNQUOTED_RE = /[|&;><()`$%]/;
+function parseDirectMultilineCommand(command) {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  const tokens = [];
+  let i = 0;
+  while (i < trimmed.length) {
+    while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "	")) i++;
+    if (i >= trimmed.length) break;
+    if (trimmed[i] === "\r" || trimmed[i] === "\n") return null;
+    let tok = "";
+    let quote = null;
+    while (i < trimmed.length) {
+      const ch = trimmed[i];
+      if (quote === null) {
+        if (ch === " " || ch === "	") break;
+        if (ch === "\r" || ch === "\n") return null;
+        if (DIRECT_FORBIDDEN_UNQUOTED_RE.test(ch)) return null;
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          i++;
+          continue;
+        }
+        tok += ch;
+        i++;
+        continue;
+      }
+      if (quote === "'") {
+        if (ch === "'") {
+          quote = null;
+          i++;
+          continue;
+        }
+        tok += ch;
+        i++;
+        continue;
+      }
+      if (ch === "\\") {
+        let bs = 0;
+        while (i + bs < trimmed.length && trimmed[i + bs] === "\\") bs++;
+        if (trimmed[i + bs] === '"') {
+          tok += "\\".repeat(Math.floor(bs / 2));
+          if (bs % 2 === 1) {
+            tok += '"';
+          } else {
+            quote = null;
+          }
+          i += bs + 1;
+          continue;
+        }
+        tok += "\\".repeat(bs);
+        i += bs;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        i++;
+        continue;
+      }
+      tok += ch;
+      i++;
+    }
+    if (quote !== null) return null;
+    tokens.push(tok);
+  }
+  if (tokens.length === 0) return null;
+  const bin = tokens[0];
+  if (!bin) return null;
+  if (/\.(?:cmd|bat)$/i.test(bin)) return null;
+  const base = path.win32.basename(bin).toLowerCase().replace(/\.exe$/, "");
+  if (WINDOWS_CMD_BUILTINS.has(base) || WINDOWS_BATCH_SHIMS.has(base)) return null;
+  return { bin, args: tokens.slice(1) };
+}
+var WINDOWS_BATCH_SHIMS = /* @__PURE__ */ new Set([
+  "npm",
+  "npx",
+  "pnpm",
+  "pnpx",
+  "yarn",
+  "yarnpkg",
+  "corepack",
+  "tsc",
+  "tsx",
+  "eslint",
+  "prettier",
+  "vitest",
+  "jest",
+  "biome",
+  "next",
+  "vite",
+  "astro",
+  "nuxt",
+  "ng",
+  "nx",
+  "turbo",
+  "playwright",
+  "cypress"
+]);
+function escapeBatchStrayPercents(line) {
+  let out = "";
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] !== "%") {
+      out += line[i];
+      continue;
+    }
+    if (line[i + 1] === "%") {
+      out += "%%";
+      i++;
+      continue;
+    }
+    const envMatch = /^%(?:[A-Za-z_][A-Za-z0-9_]*|(?:Common)?ProgramFiles\(x86\))%/i.exec(
+      line.slice(i)
+    );
+    if (envMatch) {
+      out += envMatch[0];
+      i += envMatch[0].length - 1;
+      continue;
+    }
+    out += "%%";
+  }
+  return out;
+}
+function prefixCallForWindowsBatchShims(line) {
+  let out = "";
+  let inQuotes = false;
+  let atStmtStart = true;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (!inQuotes && atStmtStart) {
+      if (ch === " " || ch === "	") {
+        out += ch;
+        continue;
+      }
+      let cursor = i;
+      let atPrefix = "";
+      if (line[cursor] === "@") {
+        atPrefix = "@";
+        cursor++;
+        while (cursor < line.length && (line[cursor] === " " || line[cursor] === "	")) {
+          atPrefix += line[cursor];
+          cursor++;
+        }
+      }
+      let rawTok = "";
+      if (cursor < line.length && line[cursor] === '"') {
+        const closeQuote = line.indexOf('"', cursor + 1);
+        if (closeQuote !== -1) {
+          const tailMatch = /^[^\s&|><()]*/.exec(line.slice(closeQuote + 1));
+          const end = closeQuote + 1 + (tailMatch ? tailMatch[0].length : 0);
+          rawTok = line.slice(cursor, end);
+        }
+      } else if (cursor < line.length) {
+        const tokMatch = /^([^\s&|><()"]+)/.exec(line.slice(cursor));
+        if (tokMatch) {
+          rawTok = tokMatch[1];
+        }
+      }
+      if (rawTok) {
+        const unquoted = rawTok.replace(/"/g, "");
+        const base = path.win32.basename(unquoted).toLowerCase();
+        const baseNoExt = base.replace(/\.(?:cmd|bat)$/i, "");
+        const isCallKeyword = unquoted.toLowerCase() === "call";
+        if (!isCallKeyword && (WINDOWS_BATCH_SHIMS.has(baseNoExt) || /\.(?:cmd|bat)$/i.test(base))) {
+          out += `${atPrefix}call ${rawTok}`;
+        } else {
+          out += `${atPrefix}${rawTok}`;
+        }
+        i = cursor + rawTok.length - 1;
+        atStmtStart = false;
+        continue;
+      }
+      if (atPrefix) {
+        out += atPrefix;
+        i = cursor - 1;
+        atStmtStart = false;
+        continue;
+      }
+      atStmtStart = false;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      out += ch;
+      continue;
+    }
+    if (!inQuotes && (ch === "&" || ch === "|")) {
+      if (line[i + 1] === ch) {
+        out += ch + ch;
+        i++;
+        atStmtStart = true;
+        continue;
+      }
+      if (ch === "&") {
+        out += ch;
+        atStmtStart = true;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+function isCmdCommentOrEmptyLine(trimmed) {
+  return !trimmed || trimmed.startsWith("::") || /^@?rem(?:\s|$)/i.test(trimmed);
+}
+function isCmdBlockOpenParen(line, parenIdx, stmtStart) {
+  const stmtPrefix = line.slice(stmtStart, parenIdx).trim();
+  if (!stmtPrefix || stmtPrefix === "@") return true;
+  if (/(?:^|[\s)])(?:else|do)$/i.test(stmtPrefix)) return true;
+  if (/^(?:else\s+)?@?if\b/i.test(stmtPrefix)) return true;
+  if (/^@?for\b.*\bin$/i.test(stmtPrefix)) return true;
+  return false;
+}
+function countCmdUnquotedClosingParens(lines, startIndex) {
+  let count = 0;
+  for (let idx = startIndex; idx < lines.length; idx++) {
+    const rawLine = lines[idx];
+    if (isCmdCommentOrEmptyLine(rawLine.trim())) continue;
+    let inQuotes = false;
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        continue;
+      }
+      if (!inQuotes) {
+        if (ch === "^" && i + 1 < rawLine.length) {
+          i++;
+          continue;
+        }
+        if (ch === ")") count++;
+      }
+    }
+  }
+  return count;
+}
+function buildWindowsCmdBatchScript(command) {
+  const rawLines = command.trim().split(/\r?\n/);
+  const out = ["@echo off"];
+  let parenDepth = 0;
+  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+    const rawLine = rawLines[lineIdx];
+    const trimmed = rawLine.trim();
+    if (isCmdCommentOrEmptyLine(trimmed)) {
+      out.push(rawLine);
+      continue;
+    }
+    const processed = prefixCallForWindowsBatchShims(escapeBatchStrayPercents(rawLine));
+    out.push(processed);
+    let inQuotes = false;
+    let stmtStart = 0;
+    let nextDepth = parenDepth;
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        continue;
+      }
+      if (!inQuotes) {
+        if (ch === "^" && i + 1 < rawLine.length) {
+          i++;
+          continue;
+        }
+        if (ch === "&" || ch === "|") {
+          stmtStart = i + 1;
+          continue;
+        }
+        if (ch === "(") {
+          if (isCmdBlockOpenParen(rawLine, i, stmtStart)) {
+            nextDepth++;
+            stmtStart = i + 1;
+          }
+          continue;
+        }
+        if (ch === ")") {
+          if (nextDepth > 0) {
+            nextDepth--;
+            stmtStart = i + 1;
+          }
+        }
+      }
+    }
+    if (nextDepth > 0) {
+      const remainingCloseParens = countCmdUnquotedClosingParens(rawLines, lineIdx + 1);
+      parenDepth = Math.min(nextDepth, remainingCloseParens);
+    } else {
+      parenDepth = 0;
+    }
+    const continuesLine = /\^\s*$/.test(rawLine);
+    const isLabel = /^:[A-Za-z0-9_.-]+$/.test(trimmed);
+    if (parenDepth === 0 && !continuesLine && !isLabel) {
+      out.push("if %ERRORLEVEL% neq 0 exit /b %ERRORLEVEL%");
+    }
+  }
+  return `${out.join("\r\n")}\r
+`;
+}
+var tempScriptSeq = 0;
+async function runPowerShellScript(psExecutable, extraFlags, fullScript, useEncoded, options) {
+  const baseFlags = mergeWindowsPowerShellFlags(extraFlags);
+  if (!useEncoded) {
+    return spawnAndCollect(
+      psExecutable,
+      [...baseFlags, "-Command", fullScript],
+      false,
+      options
+    );
+  }
+  const encoded = encodePowerShellCommand(fullScript);
+  if (encoded.length <= MAX_PS_ENCODED_COMMAND_CHARS) {
+    return spawnAndCollect(
+      psExecutable,
+      [...baseFlags, "-EncodedCommand", encoded],
+      false,
+      options
+    );
+  }
+  const tmpPs1 = path.join(
+    os.tmpdir(),
+    `agy-fast-ps-${process.pid}-${Date.now()}-${tempScriptSeq++}.ps1`
+  );
+  try {
+    await fs.writeFile(tmpPs1, `\uFEFF${fullScript}\r
+`, "utf8");
+    const fileFlags = baseFlags.some((f) => isExecutionPolicyFlag(f)) ? baseFlags : [...baseFlags, "-ExecutionPolicy", "Bypass"];
+    return await spawnAndCollect(
+      psExecutable,
+      [...fileFlags, "-File", tmpPs1],
+      false,
+      options
+    );
+  } finally {
+    await fs.rm(tmpPs1, { force: true }).catch(() => {
+    });
+  }
+}
+async function runWindowsMultilineCmdBatch(command, options) {
+  const tmpCmd = path.join(
+    os.tmpdir(),
+    `agy-fast-cmd-${process.pid}-${Date.now()}-${tempScriptSeq++}.cmd`
+  );
+  const cmdExe = process.env.ComSpec || getWindowsSystem32Binary("cmd.exe").bin;
+  try {
+    await fs.writeFile(tmpCmd, buildWindowsCmdBatchScript(command), "utf8");
+    return await spawnAndCollect(cmdExe, ["/d", "/c", tmpCmd], false, options);
+  } finally {
+    await fs.rm(tmpCmd, { force: true }).catch(() => {
+    });
+  }
 }
 var cachedWindowsPowerShell;
 var cachedWindowsPowerShellExecPath = null;
@@ -786,41 +1601,137 @@ function withNonInteractiveGitEnv(baseEnv = process.env, platform = process.plat
   }
   return result;
 }
+function planWindowsShellRoute(command) {
+  const effectiveCommand = unwrapTrivialWindowsPowerShellCommand(command).trim();
+  const isMultiline = hasEmbeddedNewline(effectiveCommand);
+  if (!isMultiline) {
+    const explicitPs = extractExplicitWindowsPowerShellInvocation(effectiveCommand);
+    if (explicitPs) {
+      return {
+        kind: "explicit-ps-single",
+        requestedBin: explicitPs.requestedBin,
+        script: explicitPs.script,
+        effectiveCommand
+      };
+    }
+  }
+  if (isMultiline && EXPLICIT_POWERSHELL_INVOCATION_RE.test(effectiveCommand)) {
+    const parsedExplicit = parseExplicitMultilinePowerShell(effectiveCommand);
+    if (parsedExplicit) {
+      const requestedBin = parsedExplicit.bin.toLowerCase().startsWith("pwsh") ? "pwsh" : "powershell.exe";
+      return {
+        kind: "explicit-ps-multiline",
+        requestedBin,
+        bin: parsedExplicit.bin,
+        flags: parsedExplicit.flags,
+        script: parsedExplicit.script
+      };
+    }
+    if (hasNewlineInsideQuotes(effectiveCommand)) {
+      return {
+        kind: "explicit-ps-multiline-error",
+        error: "Multiline explicit PowerShell invocation with outer shell chaining is not supported on Windows; pass the PowerShell script directly without wrapping it in `pwsh -Command`."
+      };
+    }
+  }
+  if (needsPowerShellOnWindows(effectiveCommand)) {
+    return { kind: "powershell", command: effectiveCommand, isMultiline };
+  }
+  if (isMultiline) {
+    if (hasNewlineInsideQuotes(effectiveCommand)) {
+      const direct = parseDirectMultilineCommand(effectiveCommand);
+      if (direct) {
+        return { kind: "direct-multiline", bin: direct.bin, args: direct.args };
+      }
+      return {
+        kind: "direct-multiline-error",
+        error: "Multiline quoted arguments combined with shell operators are not supported by cmd.exe on Windows; use a script file or PowerShell syntax."
+      };
+    }
+    return { kind: "cmd-multiline-batch", command: effectiveCommand };
+  }
+  return { kind: "cmd-single", command: effectiveCommand };
+}
 async function runShellCommandAsync(command, options) {
   const effectiveOptions = {
     ...options,
     env: withNonInteractiveGitEnv(options.env)
   };
   if (process.platform === "win32") {
-    const effectiveCommand = unwrapTrivialWindowsPowerShellCommand(command);
-    const explicitPs = extractExplicitWindowsPowerShellInvocation(effectiveCommand);
-    if (explicitPs) {
-      const explicitExecPath = await resolveExplicitWindowsPowerShellExecPath(
-        explicitPs.requestedBin
-      );
-      if (explicitExecPath) {
-        const utf8Command = buildPowerShellUtf8Command(explicitPs.script);
-        return spawnAndCollect(
+    const route = planWindowsShellRoute(command);
+    switch (route.kind) {
+      case "explicit-ps-single": {
+        const explicitExecPath = await resolveExplicitWindowsPowerShellExecPath(
+          route.requestedBin
+        );
+        if (explicitExecPath) {
+          const utf8Command = buildPowerShellUtf8Command(route.script);
+          return runPowerShellScript(
+            explicitExecPath,
+            [],
+            utf8Command,
+            false,
+            effectiveOptions
+          );
+        }
+        return spawnAndCollect(route.effectiveCommand, [], true, effectiveOptions);
+      }
+      case "explicit-ps-multiline": {
+        const explicitExecPath = await resolveExplicitWindowsPowerShellExecPath(route.requestedBin) ?? route.bin;
+        const scriptBody = buildPowerShellUtf8Command(route.script);
+        return runPowerShellScript(
           explicitExecPath,
-          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
-          false,
+          route.flags,
+          scriptBody,
+          true,
           effectiveOptions
         );
       }
-    }
-    if (needsPowerShellOnWindows(effectiveCommand)) {
-      const psBin = await resolveWindowsPowerShell();
-      if (psBin) {
-        const utf8Command = buildPowerShellUtf8Command(effectiveCommand);
-        return spawnAndCollect(
-          cachedWindowsPowerShellExecPath ?? psBin,
-          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
-          false,
-          effectiveOptions
-        );
+      case "explicit-ps-multiline-error":
+      case "direct-multiline-error":
+        return {
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          durationMs: 0,
+          stdout: "",
+          stderr: "",
+          truncated: false,
+          error: route.error
+        };
+      case "powershell": {
+        const psBin = await resolveWindowsPowerShell();
+        if (psBin) {
+          const utf8Command = buildPowerShellUtf8Command(route.command);
+          return runPowerShellScript(
+            cachedWindowsPowerShellExecPath ?? psBin,
+            [],
+            utf8Command,
+            route.isMultiline,
+            effectiveOptions
+          );
+        }
+        if (route.isMultiline) {
+          return {
+            exitCode: null,
+            signal: null,
+            timedOut: false,
+            durationMs: 0,
+            stdout: "",
+            stderr: "",
+            truncated: false,
+            error: "Multiline PowerShell command requires pwsh or powershell.exe on Windows, which was not found."
+          };
+        }
+        return spawnAndCollect(route.command, [], true, effectiveOptions);
       }
+      case "direct-multiline":
+        return spawnAndCollect(route.bin, route.args, false, effectiveOptions);
+      case "cmd-multiline-batch":
+        return runWindowsMultilineCmdBatch(route.command, effectiveOptions);
+      case "cmd-single":
+        return spawnAndCollect(route.command, [], true, effectiveOptions);
     }
-    return spawnAndCollect(effectiveCommand, [], true, effectiveOptions);
   }
   return spawnAndCollect(command, [], true, effectiveOptions);
 }
@@ -957,7 +1868,7 @@ async function isRipgrepAvailable() {
 }
 
 // src/utils/fs-utils.ts
-import { promises as fs } from "node:fs";
+import { promises as fs2 } from "node:fs";
 import os2 from "node:os";
 import path2 from "node:path";
 var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
@@ -1040,7 +1951,7 @@ function decodeUtf16Payload(payload, bom, filePath) {
   return text;
 }
 async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024, options = {}) {
-  const stat = await fs.stat(filePath);
+  const stat = await fs2.stat(filePath);
   if (!stat.isFile()) {
     throw new Error(`Not a regular file: ${filePath}`);
   }
@@ -1049,7 +1960,7 @@ async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024, options = {})
       `File exceeds maximum size (${stat.size} bytes > ${maxBytes} bytes): ${filePath}`
     );
   }
-  const buf = await fs.readFile(filePath);
+  const buf = await fs2.readFile(filePath);
   const utf16Bom = detectUtf16Bom(buf);
   if (utf16Bom && !options.decodeUtf16) {
     throw new Error(
@@ -1279,7 +2190,7 @@ async function walkFiles(rootDir, options = {}) {
     }
     activeReaddirs++;
     try {
-      const entries = await fs.readdir(dir, { withFileTypes: true });
+      const entries = await fs2.readdir(dir, { withFileTypes: true });
       return { status: "scanned", entries };
     } catch {
       return { status: "error" };
@@ -2494,7 +3405,7 @@ function getTailLines(text, count) {
 
 // src/utils/spill.ts
 import crypto from "node:crypto";
-import fs2 from "node:fs";
+import fs3 from "node:fs";
 import os3 from "node:os";
 import path3 from "node:path";
 var SPILL_MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -2616,7 +3527,7 @@ function isOwnedByCurrentUser(st, platform) {
 }
 function verifyRealDir(dirPath, platform, checkOwner) {
   try {
-    const st = fs2.lstatSync(dirPath);
+    const st = fs3.lstatSync(dirPath);
     if (st.isSymbolicLink() || !st.isDirectory()) return false;
     if (checkOwner && !isOwnedByCurrentUser(st, platform)) return false;
     return true;
@@ -2629,7 +3540,7 @@ function ensureSafeSpillDir(paths, platform) {
   const strictSet = new Set(strictDirs);
   for (const dir of strictDirs) {
     try {
-      const st = fs2.lstatSync(dir);
+      const st = fs3.lstatSync(dir);
       if (st.isSymbolicLink() || !st.isDirectory()) return null;
       if (!isOwnedByCurrentUser(st, platform)) return null;
     } catch (err) {
@@ -2641,13 +3552,13 @@ function ensureSafeSpillDir(paths, platform) {
   let cur = spillDir;
   while (true) {
     try {
-      const st = fs2.lstatSync(cur);
+      const st = fs3.lstatSync(cur);
       if (strictSet.has(cur)) {
         if (st.isSymbolicLink() || !st.isDirectory() || !isOwnedByCurrentUser(st, platform)) {
           return null;
         }
       } else {
-        const resolvedStat = fs2.statSync(cur);
+        const resolvedStat = fs3.statSync(cur);
         if (!resolvedStat.isDirectory()) return null;
       }
       break;
@@ -2663,7 +3574,7 @@ function ensureSafeSpillDir(paths, platform) {
   for (let i = missing.length - 1; i >= 0; i--) {
     const dir = missing[i];
     try {
-      fs2.mkdirSync(dir, { mode: 448 });
+      fs3.mkdirSync(dir, { mode: 448 });
     } catch (err) {
       const code = err?.code;
       if (code !== "EEXIST") return null;
@@ -2671,7 +3582,7 @@ function ensureSafeSpillDir(paths, platform) {
     if (!verifyRealDir(dir, platform, true)) return null;
     if (platform !== "win32") {
       try {
-        fs2.chmodSync(dir, 448);
+        fs3.chmodSync(dir, 448);
       } catch {
         return null;
       }
@@ -2682,14 +3593,14 @@ function ensureSafeSpillDir(paths, platform) {
   }
   if (platform !== "win32") {
     try {
-      fs2.chmodSync(spillDir, 448);
+      fs3.chmodSync(spillDir, 448);
     } catch {
       return null;
     }
   }
   try {
-    const realCache = fs2.realpathSync(cacheDir);
-    const realSpill = fs2.realpathSync(spillDir);
+    const realCache = fs3.realpathSync(cacheDir);
+    const realSpill = fs3.realpathSync(spillDir);
     if (path3.dirname(realSpill) !== realCache || path3.basename(realSpill) !== "spills") {
       return null;
     }
@@ -2701,7 +3612,7 @@ function ensureSafeSpillDir(paths, platform) {
 }
 function rotateSpillFiles(spillDir, keepFileName, nowMs = Date.now(), maxFiles = SPILL_MAX_FILES, ttlMs = SPILL_TTL_MS) {
   try {
-    const names = fs2.readdirSync(spillDir);
+    const names = fs3.readdirSync(spillDir);
     const cutoffMs = nowMs - ttlMs;
     const survivors = [];
     for (const name of names) {
@@ -2709,14 +3620,14 @@ function rotateSpillFiles(spillDir, keepFileName, nowMs = Date.now(), maxFiles =
       const fullPath = path3.join(spillDir, name);
       let st;
       try {
-        st = fs2.lstatSync(fullPath);
+        st = fs3.lstatSync(fullPath);
       } catch {
         continue;
       }
       if (st.isSymbolicLink() || !st.isFile()) continue;
       if (name !== keepFileName && st.mtimeMs < cutoffMs) {
         try {
-          fs2.unlinkSync(fullPath);
+          fs3.unlinkSync(fullPath);
         } catch {
         }
         continue;
@@ -2735,7 +3646,7 @@ function rotateSpillFiles(spillDir, keepFileName, nowMs = Date.now(), maxFiles =
       const target = survivors[i];
       if (target.name === keepFileName) continue;
       try {
-        fs2.unlinkSync(target.fullPath);
+        fs3.unlinkSync(target.fullPath);
       } catch {
       }
     }
@@ -2753,24 +3664,24 @@ function writeExclusiveSpillFile(realSpillDir, tool, timestampMs, initialRandomH
     const realTarget = path3.join(realSpillDir, fileName);
     let fd;
     try {
-      fd = fs2.openSync(realTarget, "wx", 384);
-      fs2.writeFileSync(fd, payload, "utf8");
+      fd = fs3.openSync(realTarget, "wx", 384);
+      fs3.writeFileSync(fd, payload, "utf8");
       if (platform !== "win32") {
-        fs2.fchmodSync(fd, 384);
+        fs3.fchmodSync(fd, 384);
       }
-      fs2.closeSync(fd);
+      fs3.closeSync(fd);
       fd = void 0;
       return fileName;
     } catch (err) {
       const code = err?.code;
       if (fd !== void 0) {
         try {
-          fs2.closeSync(fd);
+          fs3.closeSync(fd);
         } catch {
         }
         fd = void 0;
         try {
-          fs2.unlinkSync(realTarget);
+          fs3.unlinkSync(realTarget);
         } catch {
         }
       }
@@ -2779,7 +3690,7 @@ function writeExclusiveSpillFile(realSpillDir, tool, timestampMs, initialRandomH
     } finally {
       if (fd !== void 0) {
         try {
-          fs2.closeSync(fd);
+          fs3.closeSync(fd);
         } catch {
         }
       }
@@ -3655,7 +4566,7 @@ function countLines(text) {
 }
 var OVERWRITE_HEADER_PEEK_BYTES = 8192;
 async function readFileHeaderBytes(filePath, maxBytes = OVERWRITE_HEADER_PEEK_BYTES) {
-  const fh = await fs3.open(filePath, "r");
+  const fh = await fs4.open(filePath, "r");
   try {
     const buf = Buffer.allocUnsafe(maxBytes);
     const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
@@ -3682,7 +4593,7 @@ async function readOverwriteOriginal(writeTargetPath, size, relPath) {
       return { ok: false, error: nonTextErr2 };
     }
   }
-  const buffer = await fs3.readFile(writeTargetPath);
+  const buffer = await fs4.readFile(writeTargetPath);
   const nonTextErr = classifyNonTextOverwriteBuffer(buffer, relPath);
   if (nonTextErr) {
     return { ok: false, error: nonTextErr };
@@ -3730,7 +4641,7 @@ function isOutsideCwdWriteAllowed(env = process.env) {
 }
 async function canonicalizeTargetPath(absPath) {
   try {
-    return await fs3.realpath(absPath);
+    return await fs4.realpath(absPath);
   } catch {
     const trailingSegments = [];
     let current = absPath;
@@ -3742,7 +4653,7 @@ async function canonicalizeTargetPath(absPath) {
       trailingSegments.push(path4.basename(current));
       current = parent;
       try {
-        const realAncestor = await fs3.realpath(current);
+        const realAncestor = await fs4.realpath(current);
         return path4.join(realAncestor, ...trailingSegments.reverse());
       } catch {
       }
@@ -3754,7 +4665,7 @@ async function findMissingAncestorDirs(dir) {
   let current = path4.resolve(dir);
   while (true) {
     try {
-      await fs3.lstat(current);
+      await fs4.lstat(current);
       break;
     } catch (err) {
       if (err?.code !== "ENOENT") {
@@ -3780,17 +4691,17 @@ async function commitPlannedWrites(plans) {
     for (const plan of plans) {
       if (plan.isNoOp) continue;
       const target = plan.writeTargetPath;
-      const current = await fs3.lstat(target).catch((err) => {
+      const current = await fs4.lstat(target).catch((err) => {
         if (err.code === "ENOENT") return null;
         throw err;
       });
       let matches = false;
       if (plan.originalSymlinkTarget !== null && plan.originalSymlinkTarget !== void 0) {
-        matches = current?.isSymbolicLink() === true && await fs3.readlink(target) === plan.originalSymlinkTarget;
+        matches = current?.isSymbolicLink() === true && await fs4.readlink(target) === plan.originalSymlinkTarget;
       } else if (!plan.existed) {
         matches = current === null;
       } else if (current?.isFile() && plan.originalBuffer !== null) {
-        matches = current.size === plan.originalBuffer.length && (await fs3.readFile(target)).equals(plan.originalBuffer);
+        matches = current.size === plan.originalBuffer.length && (await fs4.readFile(target)).equals(plan.originalBuffer);
       }
       if (!matches) {
         throw new Error(`Edit conflict: ${plan.relPath} changed after planning; re-read and retry`);
@@ -3818,43 +4729,43 @@ async function writePlannedFiles(plans) {
           createdDirs.push(d);
         }
       }
-      await fs3.mkdir(dir, { recursive: true });
+      await fs4.mkdir(dir, { recursive: true });
       const tmpPath = path4.join(
         dir,
         `.agy-tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
       );
       try {
-        await fs3.writeFile(tmpPath, plan.newContent, "utf8");
+        await fs4.writeFile(tmpPath, plan.newContent, "utf8");
         if (plan.originalMode !== null && process.platform !== "win32") {
-          await fs3.chmod(tmpPath, plan.originalMode);
+          await fs4.chmod(tmpPath, plan.originalMode);
         }
       } catch (tmpErr) {
         try {
-          await fs3.unlink(tmpPath);
+          await fs4.unlink(tmpPath);
         } catch {
         }
         throw tmpErr;
       }
       try {
-        await fs3.rename(tmpPath, target);
+        await fs4.rename(tmpPath, target);
         written.push(plan);
       } catch (renameErr) {
         try {
-          await fs3.unlink(tmpPath);
+          await fs4.unlink(tmpPath);
         } catch {
         }
         if (createdDirSet.has(target)) throw renameErr;
         written.push(plan);
         if (plan.originalSymlinkTarget) {
           try {
-            await fs3.unlink(target);
+            await fs4.unlink(target);
           } catch {
           }
         }
-        await fs3.writeFile(target, plan.newContent, "utf8");
+        await fs4.writeFile(target, plan.newContent, "utf8");
         if (plan.originalMode !== null && process.platform !== "win32") {
           try {
-            await fs3.chmod(target, plan.originalMode);
+            await fs4.chmod(target, plan.originalMode);
           } catch {
           }
         }
@@ -3868,16 +4779,16 @@ async function writePlannedFiles(plans) {
       const target = item.writeTargetPath;
       try {
         if (item.originalSymlinkTarget) {
-          await fs3.unlink(target).catch(() => {
+          await fs4.unlink(target).catch(() => {
           });
-          await fs3.symlink(item.originalSymlinkTarget, target);
+          await fs4.symlink(item.originalSymlinkTarget, target);
         } else if (item.existed && item.originalBuffer !== null) {
-          await fs3.writeFile(target, item.originalBuffer);
+          await fs4.writeFile(target, item.originalBuffer);
           if (item.originalMode !== null && process.platform !== "win32") {
-            await fs3.chmod(target, item.originalMode);
+            await fs4.chmod(target, item.originalMode);
           }
         } else if (!item.existed) {
-          await fs3.unlink(target).catch((unlinkErr) => {
+          await fs4.unlink(target).catch((unlinkErr) => {
             if (unlinkErr.code !== "ENOENT") throw unlinkErr;
           });
         }
@@ -3887,7 +4798,7 @@ async function writePlannedFiles(plans) {
     }
     for (let i = createdDirs.length - 1; i >= 0; i--) {
       try {
-        await fs3.rmdir(createdDirs[i]);
+        await fs4.rmdir(createdDirs[i]);
       } catch (cleanupErr) {
         if (cleanupErr.code !== "ENOENT") {
           rollbackFailures.push(`${createdDirs[i]}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
@@ -4624,7 +5535,7 @@ async function runApplyEdits(input) {
       };
     }
     try {
-      const st = await fs3.stat(resolvedVerifyCwd);
+      const st = await fs4.stat(resolvedVerifyCwd);
       if (!st.isDirectory()) {
         return {
           text: `Validation failed (0 files modified):
@@ -4722,10 +5633,10 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       let originalMode = null;
       let originalSymlinkTarget = null;
       try {
-        const lst = await fs3.lstat(item.writeTargetPath);
+        const lst = await fs4.lstat(item.writeTargetPath);
         if (lst.isSymbolicLink()) {
           try {
-            const st = await fs3.stat(item.writeTargetPath);
+            const st = await fs4.stat(item.writeTargetPath);
             if (st.isDirectory()) {
               errors.push(`${item.relPath}: target path is a directory`);
               continue;
@@ -4757,7 +5668,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
                 );
                 continue;
               }
-              originalSymlinkTarget = await fs3.readlink(item.writeTargetPath);
+              originalSymlinkTarget = await fs4.readlink(item.writeTargetPath);
             } else {
               errors.push(
                 `${item.relPath}: ${statErr instanceof Error ? statErr.message : String(statErr)}`
@@ -4766,7 +5677,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
             }
           }
         } else {
-          const st = await fs3.stat(item.writeTargetPath);
+          const st = await fs4.stat(item.writeTargetPath);
           if (st.isDirectory()) {
             errors.push(`${item.relPath}: target path is a directory`);
             continue;
@@ -5123,7 +6034,7 @@ ${packedDiff}`,
 }
 
 // src/tools/batch-search.ts
-import { promises as fs4 } from "node:fs";
+import { promises as fs5 } from "node:fs";
 import path5 from "node:path";
 
 // src/utils/fuzzy-match.ts
@@ -5626,7 +6537,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
   const summary = query.outputMode === "count" || query.outputMode === "files_with_matches";
   const typeGlobs = resolveFileTypeGlobs(query.fileType);
   const matchesType = fileTypeMatcher(query.fileType);
-  const fileStat = await fs4.stat(searchRoot);
+  const fileStat = await fs5.stat(searchRoot);
   const isFileTarget = fileStat.isFile();
   if (isFileTarget) {
     if (typeGlobs && !matchesType(searchRoot)) {
@@ -5645,7 +6556,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
         return { files: [], totalMatches: 0, truncated: false };
       }
     }
-    const fh = await fs4.open(searchRoot, "r");
+    const fh = await fs5.open(searchRoot, "r");
     try {
       const head = Buffer.alloc(Math.min(fileStat.size, 8192));
       const { bytesRead } = await fh.read(head, 0, head.length, 0);
@@ -6048,7 +6959,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     }
     return globNegated ? !matched : matched;
   };
-  const stat = await fs4.stat(searchRoot);
+  const stat = await fs5.stat(searchRoot);
   const perFileCap = stat.isFile() ? maxResults : Math.min(maxResults, 50);
   let targetFiles;
   let discoveryBudgetExceeded = false;
@@ -6160,9 +7071,9 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     const results = await Promise.all(
       batch.map(async ({ abs: absFile, rel: relFile }) => {
         try {
-          const st = await fs4.stat(absFile);
+          const st = await fs5.stat(absFile);
           if (st.size > 2 * 1024 * 1024) return null;
-          const buf = await fs4.readFile(absFile);
+          const buf = await fs5.readFile(absFile);
           if (isLikelyBinary(buf)) return null;
           if (patternBuf && buf.indexOf(patternBuf) === -1) return null;
           const content = buf.toString("utf8");
@@ -6300,7 +7211,7 @@ async function formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, sor
     const mtimes = /* @__PURE__ */ new Map();
     for (let i = 0; i < sortedFiles.length; i += 32) {
       await Promise.all(sortedFiles.slice(i, i + 32).map(async (file) => {
-        const stat = await fs4.lstat(path5.join(searchRoot, file)).catch(() => void 0);
+        const stat = await fs5.lstat(path5.join(searchRoot, file)).catch(() => void 0);
         mtimes.set(file, stat?.mtimeMs ?? -Infinity);
       }));
     }
@@ -7051,7 +7962,7 @@ async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
     const searchRoot = query.path ? resolvePath(query.path, baseCwd) : baseCwd;
     let targetStat;
     try {
-      targetStat = await fs4.stat(searchRoot);
+      targetStat = await fs5.stat(searchRoot);
     } catch {
       throw new Error(`Path does not exist: ${query.path || baseCwd}`);
     }
@@ -7187,7 +8098,7 @@ async function runBatchSearch(input, options = {}) {
   const queries = rawQueries;
   const baseCwd = resolvePath(input.cwd || process.cwd());
   try {
-    const st = await fs4.stat(baseCwd);
+    const st = await fs5.stat(baseCwd);
     if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
@@ -10464,7 +11375,7 @@ async function runQuickOutline(input) {
 }
 
 // src/tools/run-checks.ts
-import { promises as fs5 } from "node:fs";
+import { promises as fs6 } from "node:fs";
 import { performance } from "node:perf_hooks";
 async function mapWithConcurrency(items, concurrency, worker) {
   const results = new Array(items.length);
@@ -10624,7 +11535,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   }
   const baseCwd = resolvePath(input.cwd || process.cwd());
   try {
-    const st = await fs5.stat(baseCwd);
+    const st = await fs6.stat(baseCwd);
     if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
@@ -10659,7 +11570,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     const cmdCwd = trimmedSpecCwd ? resolvePath(trimmedSpecCwd, baseCwd) : baseCwd;
     if (trimmedSpecCwd) {
       try {
-        const st = await fs5.stat(cmdCwd);
+        const st = await fs6.stat(cmdCwd);
         if (!st.isDirectory()) {
           return {
             text: `Error: commands[${i}].cwd is not a directory: ${cmdCwd}`,
@@ -11745,19 +12656,19 @@ async function runAgyFastCli(argv, io = {}) {
       const fallbackFile = resolvePath(trimmedInputFile, defaultCwd);
       if (fallbackFile !== resolvedFile) {
         try {
-          await fs6.access(resolvedFile);
+          await fs7.access(resolvedFile);
         } catch (err) {
           const code = err?.code;
           if (code === "ENOENT") {
             try {
-              await fs6.access(fallbackFile);
+              await fs7.access(fallbackFile);
               resolvedFile = fallbackFile;
             } catch {
             }
           }
         }
       }
-      const preStat = await fs6.stat(resolvedFile);
+      const preStat = await fs7.stat(resolvedFile);
       if (!preStat.isFile()) {
         throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
       }
@@ -11766,7 +12677,7 @@ async function runAgyFastCli(argv, io = {}) {
       }
       let fh;
       try {
-        fh = await fs6.open(resolvedFile, "r");
+        fh = await fs7.open(resolvedFile, "r");
       } catch (err) {
         if (err?.code === "EISDIR") {
           throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
@@ -11960,7 +12871,7 @@ function shouldCliExitNonZero(tool, result) {
 }
 
 // src/mcp-server-core.ts
-import fs9 from "node:fs";
+import fs10 from "node:fs";
 import os5 from "node:os";
 import path9 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
@@ -12606,7 +13517,7 @@ ${serialized}`);
 };
 
 // src/utils/host-compat.ts
-import fs7 from "node:fs";
+import fs8 from "node:fs";
 import os4 from "node:os";
 import path7 from "node:path";
 var HOST_COMPAT_RULES = [
@@ -12883,7 +13794,7 @@ function getConfigPath(env = process.env) {
 }
 function readSavedEditsFormatSync(env = process.env) {
   try {
-    const raw = fs7.readFileSync(getConfigPath(env), "utf8");
+    const raw = fs8.readFileSync(getConfigPath(env), "utf8");
     const parsed = JSON.parse(raw);
     return parseEditsFormatMode(parsed?.editsFormat) ?? void 0;
   } catch {
@@ -12892,7 +13803,7 @@ function readSavedEditsFormatSync(env = process.env) {
 }
 
 // src/utils/session-workspace.ts
-import fs8 from "node:fs";
+import fs9 from "node:fs";
 import path8 from "node:path";
 
 // src/utils/snapshot.ts
@@ -12937,7 +13848,7 @@ function isFullAbsolutePath(dirPath) {
 function canonicalizeDirSync(dirPath) {
   const resolved = path8.resolve(dirPath);
   try {
-    return typeof fs8.realpathSync.native === "function" ? fs8.realpathSync.native(resolved) : fs8.realpathSync(resolved);
+    return typeof fs9.realpathSync.native === "function" ? fs9.realpathSync.native(resolved) : fs9.realpathSync(resolved);
   } catch {
     return resolved;
   }
@@ -12968,7 +13879,7 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
         if (!allowLinkedDevCheckout) {
           return trimmedEnvRoot;
         }
-        const isDevCheckout = fs8.existsSync(
+        const isDevCheckout = fs9.existsSync(
           path8.join(canonEnvRoot, "src", "mcp-server.ts")
         );
         if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
@@ -12980,7 +13891,7 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
   const resolvedScriptRoot = path8.resolve(scriptPluginRoot);
   const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
   if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs8.existsSync(path8.join(canonScriptRoot, "plugin.json")) && !fs8.existsSync(path8.join(canonScriptRoot, "src", "mcp-server.ts"));
+    const isRuntimeOnlyInstall = fs9.existsSync(path8.join(canonScriptRoot, "plugin.json")) && !fs9.existsSync(path8.join(canonScriptRoot, "src", "mcp-server.ts"));
     if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
       return scriptPluginRoot;
     }
@@ -13242,7 +14153,7 @@ function nearestExistingDirSync(targetPath) {
   let cur = path9.resolve(targetPath);
   for (let depth = 0; depth < 32; depth++) {
     try {
-      const st = fs9.statSync(cur);
+      const st = fs10.statSync(cur);
       if (st.isDirectory()) return cur;
       const parent = path9.dirname(cur);
       if (parent === cur) return null;
@@ -13515,7 +14426,7 @@ function createAgyFastServer(options = {}) {
     onWorkspaceRoots: (paths) => {
       for (const candidate of paths) {
         try {
-          if (fs9.statSync(candidate).isDirectory()) {
+          if (fs10.statSync(candidate).isDirectory()) {
             defaultCwd = candidate;
             return;
           }

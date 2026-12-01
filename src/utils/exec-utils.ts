@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -254,14 +255,64 @@ const PS_UTF8_PREFIX =
 const WINDOWS_PS_WRAPPER_BIN_RE =
   /^(?:"(?:pwsh|powershell)(?:\.exe)?"|'(?:pwsh|powershell)(?:\.exe)?'|(?:pwsh|powershell)(?:\.exe)?)(?=\s)/i;
 
-const WINDOWS_PS_BENIGN_FLAGS = new Set([
-  "-noprofile",
-  "-nop",
-  "-noninteractive",
-  "-noni",
-  "-nologo",
-  "-nol",
-]);
+function isPowerShellFlagPrefix(
+  flag: string,
+  canonicalLower: string,
+  minLength: number,
+): boolean {
+  const lower = flag.toLowerCase();
+  return lower.length >= minLength && canonicalLower.startsWith(lower);
+}
+
+function isNoLogoFlag(flag: string): boolean {
+  return isPowerShellFlagPrefix(flag, "-nologo", 4);
+}
+
+function isNoProfileFlag(flag: string): boolean {
+  return isPowerShellFlagPrefix(flag, "-noprofile", 4);
+}
+
+function isNonInteractiveFlag(flag: string): boolean {
+  return isPowerShellFlagPrefix(flag, "-noninteractive", 5);
+}
+
+function isBenignWindowsPowerShellFlag(flag: string): boolean {
+  return isNoLogoFlag(flag) || isNoProfileFlag(flag) || isNonInteractiveFlag(flag);
+}
+
+function isExecutionPolicyFlag(flag: string): boolean {
+  const lower = flag.toLowerCase();
+  return lower === "-ep" || isPowerShellFlagPrefix(flag, "-executionpolicy", 3);
+}
+
+/**
+ * Preserves all caller-supplied PowerShell flags and appends whichever of
+ * `-NoLogo`, `-NoProfile`, and `-NonInteractive` are not already present
+ * (accounting for case-insensitive PowerShell short prefixes such as `-nol`,
+ * `-nop`, `-noprof`, and `-noni`).
+ */
+export function mergeWindowsPowerShellFlags(extraFlags: readonly string[]): string[] {
+  const merged = [...extraFlags];
+  let hasNoLogo = false;
+  let hasNoProfile = false;
+  let hasNonInteractive = false;
+
+  for (let i = 0; i < extraFlags.length; i++) {
+    const flag = extraFlags[i]!;
+    if (isExecutionPolicyFlag(flag)) {
+      i++;
+      continue;
+    }
+    if (isNoLogoFlag(flag)) hasNoLogo = true;
+    else if (isNoProfileFlag(flag)) hasNoProfile = true;
+    else if (isNonInteractiveFlag(flag)) hasNonInteractive = true;
+  }
+
+  if (!hasNoLogo) merged.push("-NoLogo");
+  if (!hasNoProfile) merged.push("-NoProfile");
+  if (!hasNonInteractive) merged.push("-NonInteractive");
+  return merged;
+}
 
 const WINDOWS_UNWRAP_SAFE_BINS = new Set([
   "git",
@@ -354,7 +405,7 @@ export function unwrapTrivialWindowsPowerShellCommand(command: string): string {
       sawCommandFlag = true;
       break;
     }
-    if (!WINDOWS_PS_BENIGN_FLAGS.has(lower)) {
+    if (!isBenignWindowsPowerShellFlag(tok)) {
       return command;
     }
   }
@@ -568,7 +619,7 @@ export function extractExplicitWindowsPowerShellInvocation(
       sawCommandFlag = true;
       break;
     }
-    if (!WINDOWS_PS_BENIGN_FLAGS.has(lower)) {
+    if (!isBenignWindowsPowerShellFlag(tok)) {
       return null;
     }
   }
@@ -653,6 +704,15 @@ function stripQuotedSpans(command: string, stripDoubleQuotes: boolean): string {
 }
 
 /**
+ * Returns true only when `command` has an embedded line break AFTER stripping
+ * leading/trailing whitespace so single-line commands with trailing `\n`/`\r\n`
+ * keep fast `cmd.exe` execution on Windows.
+ */
+export function hasEmbeddedNewline(command: string): boolean {
+  return /[\r\n]/.test(command.trim());
+}
+
+/**
  * Detects whether a Windows command uses PowerShell syntax (`$env:VAR`, automatic
  * variables, subexpressions, PascalCase `Verb-Noun` cmdlets, or unquoted `; `
  * statement chaining outside cmd.exe / PowerShell 5.1-incompatible constructs)
@@ -660,31 +720,28 @@ function stripQuotedSpans(command: string, stripDoubleQuotes: boolean): string {
  * quoting behavior.
  */
 export function needsPowerShellOnWindows(command: string): boolean {
-  if (!command || EXPLICIT_POWERSHELL_INVOCATION_RE.test(command)) {
+  const trimmed = command.trim();
+  if (!trimmed || EXPLICIT_POWERSHELL_INVOCATION_RE.test(trimmed)) {
     return false;
   }
-  const withoutSingle = stripQuotedSpans(command, false);
+  const withoutSingle = stripQuotedSpans(trimmed, false);
   if (WINDOWS_PS_DOUBLE_QUOTABLE_VAR_RE.test(withoutSingle)) {
     return true;
   }
-  const unquoted = stripQuotedSpans(command, true);
+  const unquoted = stripQuotedSpans(trimmed, true);
   return (
     WINDOWS_PS_UNQUOTED_SYNTAX_RE.test(unquoted) ||
     WINDOWS_PS_CMDLET_RE.test(unquoted) ||
-    hasPowerShellSemicolonChaining(command, withoutSingle, unquoted)
+    hasPowerShellSemicolonChaining(trimmed, withoutSingle, unquoted)
   );
 }
 
-/**
- * Prepends `&` when a PowerShell command starts with a quoted executable path
- * followed by whitespace + arguments (e.g. `"C:\Program Files\nodejs\node.exe" -v`),
- * while leaving PowerShell string expressions (`"$Env:PATH".Split(';')`,
- * `"$Env:FOO" > out.txt`, `'it''s' + $Env:FOO`, etc.) untouched.
- */
-export function formatPowerShellCommand(command: string): string {
-  const trimmed = command.trim();
+function formatSinglePowerShellLine(line: string): string {
+  const leadMatch = /^([ \t]*)/.exec(line);
+  const indent = leadMatch?.[1] ?? "";
+  const trimmed = line.slice(indent.length);
   if (!trimmed || (trimmed[0] !== '"' && trimmed[0] !== "'")) {
-    return command;
+    return line;
   }
   const quote = trimmed[0];
   let idx = 1;
@@ -700,22 +757,966 @@ export function formatPowerShellCommand(command: string): string {
         continue;
       }
       const afterQuote = trimmed.slice(idx + 1);
+      if (!/^[ \t]+/.test(afterQuote)) {
+        return line;
+      }
       const rest = afterQuote.replace(/^[ \t]+/, "");
-      if (rest.length === afterQuote.length || !rest || /^[\r\n]/.test(rest)) {
-        return command;
+      if (rest && !/^[\r\n]/.test(rest) && !PS_NON_INVOCATION_TAIL_RE.test(rest)) {
+        return `${indent}& ${trimmed}`;
       }
-      if (!PS_NON_INVOCATION_TAIL_RE.test(rest)) {
-        return `& ${trimmed}`;
-      }
-      return command;
+      return line;
     }
     idx++;
   }
-  return command;
+  return line;
+}
+
+interface PowerShellScanState {
+  quote: '"' | "'" | null;
+  hereQuote: '"' | "'" | null;
+  inBlockComment: boolean;
+}
+
+function advancePowerShellQuoteState(
+  line: string,
+  state: PowerShellScanState,
+): void {
+  if (state.hereQuote) {
+    const closeMarker = state.hereQuote === '"' ? '"@' : "'@";
+    if (line.startsWith(closeMarker) && line.slice(2).trim() === "") {
+      state.hereQuote = null;
+    }
+    return;
+  }
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    const next = line[i + 1];
+    if (state.inBlockComment) {
+      if (ch === "#" && next === ">") {
+        state.inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (state.quote === "'") {
+      if (ch === "'") {
+        if (next === "'") i++;
+        else state.quote = null;
+      }
+      continue;
+    }
+    if (state.quote === '"') {
+      if (ch === "`" && next !== undefined) {
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        if (next === '"') i++;
+        else state.quote = null;
+      }
+      continue;
+    }
+    if (ch === "<" && next === "#") {
+      state.inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "#") break;
+    if (ch === "@" && (next === '"' || next === "'") && line.slice(i + 2).trim() === "") {
+      state.hereQuote = next;
+      return;
+    }
+    if (ch === "'" || ch === '"') {
+      state.quote = ch;
+    }
+  }
+}
+
+/**
+ * Prepends `&` when a PowerShell command (or any top-level line of a multiline
+ * PowerShell script) starts with a quoted executable path followed by horizontal
+ * whitespace + arguments (e.g. `"C:\Program Files\nodejs\node.exe" -v`), while
+ * leaving PowerShell string expressions (`"$Env:PATH".Split(';')`, `"hello" \n...`,
+ * `"$Env:FOO" > out.txt`, `'it''s' + $Env:FOO`, etc.) untouched.
+ */
+export function formatPowerShellCommand(command: string): string {
+  if (!/[\r\n]/.test(command)) {
+    const trimmed = command.trim();
+    if (!trimmed || (trimmed[0] !== '"' && trimmed[0] !== "'")) {
+      return command;
+    }
+    const formatted = formatSinglePowerShellLine(trimmed);
+    return formatted === trimmed ? command : formatted;
+  }
+
+  const parts = command.split(/(\r\n|\n|\r)/);
+  const state: PowerShellScanState = {
+    quote: null,
+    hereQuote: null,
+    inBlockComment: false,
+  };
+  let changed = false;
+  const outParts: string[] = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i] ?? "";
+    const sep = parts[i + 1] ?? "";
+    const formatted =
+      state.quote === null && state.hereQuote === null && !state.inBlockComment
+        ? formatSinglePowerShellLine(line)
+        : line;
+    if (formatted !== line) changed = true;
+    outParts.push(formatted, sep);
+    advancePowerShellQuoteState(line, state);
+  }
+  return changed ? outParts.join("") : command;
+}
+
+const PS_FAIL_FAST_STMT_CHECK =
+  "$__agyOk = $?; $__agyCode = $LASTEXITCODE; if ($__agyCode -and $__agyCode -ne 0) { exit $__agyCode }; if (-not $__agyOk -and $null -eq $__agyCode) { exit 1 }; $global:LASTEXITCODE = $null";
+
+const PS_LINE_CONTINUATION_TAIL_RE = /(?:`|\||,|&&|\|\||[{(=]|(?<!\+)\+)\s*$/;
+const PS_NEXT_BLOCK_CONT_RE = /^\s*(?:[{}|]|else\b|elseif\b|catch\b|finally\b)/i;
+
+function peekNextNonCommentPowerShellLine(lines: readonly string[], startIndex: number): string {
+  let inBlockComment = false;
+  for (let k = startIndex; k < lines.length; k++) {
+    const raw = lines[k]!;
+    let code = "";
+    for (let j = 0; j < raw.length; j++) {
+      const ch = raw[j]!;
+      const next = raw[j + 1];
+      if (inBlockComment) {
+        if (ch === "#" && next === ">") {
+          inBlockComment = false;
+          j++;
+        }
+        continue;
+      }
+      if (ch === "<" && next === "#") {
+        inBlockComment = true;
+        j++;
+        continue;
+      }
+      if (ch === "#") break;
+      code += ch;
+    }
+    const trimmed = code.trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
+/**
+ * Wraps complete top-level statements in a multiline PowerShell script with a
+ * fail-fast check that terminates on BOTH cmdlet errors (e.g. `Set-Location`
+ * missing dir) and non-zero native `$LASTEXITCODE`, while staying safe on
+ * Windows PowerShell 5.1 when native commands write benign warnings to stderr
+ * and exit 0.
+ */
+export function wrapMultilinePowerShellFailFast(script: string): string {
+  const lines = script.split(/\r?\n/);
+  const state: PowerShellScanState = {
+    quote: null,
+    hereQuote: null,
+    inBlockComment: false,
+  };
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let hasPendingCodeBeforeBlockComment = false;
+
+  const out: string[] = ["$global:LASTEXITCODE = $null"];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const wasInMultilineToken = state.quote !== null || state.hereQuote !== null;
+    out.push(line);
+
+    if (state.hereQuote) {
+      advancePowerShellQuoteState(line, state);
+      continue;
+    }
+
+    let codePart = "";
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j]!;
+      const next = line[j + 1];
+      if (state.inBlockComment) {
+        if (ch === "#" && next === ">") {
+          state.inBlockComment = false;
+          j++;
+        }
+        continue;
+      }
+      if (state.quote === "'") {
+        if (ch === "'") {
+          if (next === "'") j++;
+          else state.quote = null;
+        }
+        continue;
+      }
+      if (state.quote === '"') {
+        if (ch === "`" && next !== undefined) {
+          j++;
+          continue;
+        }
+        if (ch === '"') {
+          if (next === '"') j++;
+          else state.quote = null;
+        }
+        continue;
+      }
+      if (ch === "<" && next === "#") {
+        state.inBlockComment = true;
+        j++;
+        continue;
+      }
+      if (ch === "#") break;
+      if (ch === "@" && (next === '"' || next === "'") && line.slice(j + 2).trim() === "") {
+        state.hereQuote = next;
+        break;
+      }
+      if (ch === "'" || ch === '"') {
+        state.quote = ch;
+        codePart += " __STR__ ";
+        continue;
+      }
+      if (ch === "{") braceDepth++;
+      else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+      else if (ch === "(") parenDepth++;
+      else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+      else if (ch === "[") bracketDepth++;
+      else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+      codePart += ch;
+    }
+
+    const trimmedCode = codePart.trim();
+    if (state.inBlockComment) {
+      if (trimmedCode && !PS_LINE_CONTINUATION_TAIL_RE.test(trimmedCode)) {
+        hasPendingCodeBeforeBlockComment = true;
+      }
+      continue;
+    }
+    const hadPendingCode = hasPendingCodeBeforeBlockComment;
+    if (hadPendingCode) {
+      hasPendingCodeBeforeBlockComment = false;
+    }
+    if (!trimmedCode && !wasInMultilineToken && !hadPendingCode) continue;
+    if (
+      state.quote !== null ||
+      state.hereQuote !== null ||
+      braceDepth > 0 ||
+      parenDepth > 0 ||
+      bracketDepth > 0
+    ) {
+      continue;
+    }
+    if (trimmedCode && PS_LINE_CONTINUATION_TAIL_RE.test(trimmedCode)) continue;
+
+    // Peek next non-empty, non-comment line for `else` / `catch` / `finally` / `}`
+    const nextNonEmpty = peekNextNonCommentPowerShellLine(lines, i + 1);
+    if (nextNonEmpty && PS_NEXT_BLOCK_CONT_RE.test(nextNonEmpty)) continue;
+
+    out.push(PS_FAIL_FAST_STMT_CHECK);
+  }
+  return out.join("\n");
 }
 
 export function buildPowerShellUtf8Command(command: string): string {
+  const trimmed = command.trim();
+  if (hasEmbeddedNewline(trimmed)) {
+    const formatted = formatPowerShellCommand(trimmed);
+    return `${PS_UTF8_PREFIX}\n${wrapMultilinePowerShellFailFast(formatted)}`;
+  }
   return `${PS_UTF8_PREFIX} ${formatPowerShellCommand(command)}`;
+}
+
+/**
+ * Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand`,
+ * preserving embedded newlines and complex quoting across Windows CreateProcess.
+ */
+export function encodePowerShellCommand(script: string): string {
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+
+// Stay safely below Windows CreateProcess's 32,767-char command-line limit
+export const MAX_PS_ENCODED_COMMAND_CHARS = 28_000;
+
+export function buildWindowsPowerShellArgs(
+  command: string,
+  extraFlags: readonly string[] = [],
+): string[] {
+  const baseFlags = mergeWindowsPowerShellFlags(extraFlags);
+  const utf8Command = buildPowerShellUtf8Command(command);
+  if (hasEmbeddedNewline(command)) {
+    return [...baseFlags, "-EncodedCommand", encodePowerShellCommand(utf8Command)];
+  }
+  return [...baseFlags, "-Command", utf8Command];
+}
+
+export interface ParsedExplicitPowerShell {
+  bin: string;
+  flags: string[];
+  script: string;
+}
+
+/**
+ * Parses an explicit `pwsh`/`powershell` invocation containing `-Command`/`-c`
+ * and embedded newlines so it can be executed directly with `shell: false` +
+ * `-EncodedCommand` instead of falling through to `cmd.exe` and truncating.
+ */
+export function parseExplicitMultilinePowerShell(
+  command: string,
+): ParsedExplicitPowerShell | null {
+  const trimmed = command.trim();
+  if (!hasEmbeddedNewline(trimmed)) return null;
+  const binMatch = WINDOWS_PS_WRAPPER_BIN_RE.exec(trimmed);
+  if (!binMatch) return null;
+
+  const rawBin = binMatch[0]!.trim();
+  const bin =
+    (rawBin.startsWith('"') && rawBin.endsWith('"')) ||
+    (rawBin.startsWith("'") && rawBin.endsWith("'"))
+      ? rawBin.slice(1, -1)
+      : rawBin;
+
+  let rest = trimmed.slice(binMatch[0]!.length);
+  const flags: string[] = [];
+  let sawCommandFlag = false;
+  while (true) {
+    rest = rest.replace(/^[ \t]+/, "");
+    if (!rest || rest[0] === "\r" || rest[0] === "\n") return null;
+    const tokMatch = /^(\S+)/.exec(rest);
+    if (!tokMatch) return null;
+    const tok = tokMatch[1]!;
+    const lower = tok.toLowerCase();
+    rest = rest.slice(tok.length);
+    if (lower === "-command" || lower === "-c") {
+      if (!/^[ \t]/.test(rest)) return null;
+      sawCommandFlag = true;
+      break;
+    }
+    if (isBenignWindowsPowerShellFlag(tok)) {
+      flags.push(tok);
+      continue;
+    }
+    if (isExecutionPolicyFlag(tok)) {
+      rest = rest.replace(/^[ \t]+/, "");
+      if (!rest || rest[0] === "\r" || rest[0] === "\n") return null;
+      const valMatch = /^(\S+)/.exec(rest);
+      if (!valMatch) return null;
+      flags.push(tok, valMatch[1]!);
+      rest = rest.slice(valMatch[1]!.length);
+      continue;
+    }
+    return null;
+  }
+  if (!sawCommandFlag) return null;
+
+  const payload = rest.replace(/^[ \t]+/, "");
+  if (!payload || (payload[0] !== '"' && payload[0] !== "'")) return null;
+
+  const quote = payload[0];
+  // Ensure outer quotes wrap the entire payload with no trailing outer shell operators,
+  // using exact Windows CommandLineToArgvW backslash-parity rules + doubled quotes.
+  let idx = 1;
+  let closedAt = -1;
+  let script = "";
+  if (quote === "'") {
+    while (idx < payload.length) {
+      if (payload[idx] === "'") {
+        if (payload[idx + 1] === "'") {
+          script += "'";
+          idx += 2;
+          continue;
+        }
+        closedAt = idx;
+        break;
+      }
+      script += payload[idx]!;
+      idx++;
+    }
+  } else {
+    while (idx < payload.length) {
+      if (payload[idx] === "\\") {
+        let bs = 0;
+        while (idx + bs < payload.length && payload[idx + bs] === "\\") bs++;
+        if (payload[idx + bs] === '"') {
+          script += "\\".repeat(Math.floor(bs / 2));
+          if (bs % 2 === 1) {
+            script += '"';
+            idx += bs + 1;
+            continue;
+          }
+          if (payload[idx + bs + 1] === '"') {
+            script += '"';
+            idx += bs + 2;
+            continue;
+          }
+          closedAt = idx + bs;
+          break;
+        }
+        script += "\\".repeat(bs);
+        idx += bs;
+        continue;
+      }
+      if (payload[idx] === "`") {
+        let bt = 0;
+        while (idx + bt < payload.length && payload[idx + bt] === "`") bt++;
+        if (payload[idx + bt] === '"' && bt % 2 === 1) {
+          script += `${"`".repeat(bt)}"`;
+          idx += bt + 1;
+          continue;
+        }
+        script += "`".repeat(bt);
+        idx += bt;
+        continue;
+      }
+      if (payload[idx] === '"') {
+        if (payload[idx + 1] === '"') {
+          script += '"';
+          idx += 2;
+          continue;
+        }
+        closedAt = idx;
+        break;
+      }
+      script += payload[idx]!;
+      idx++;
+    }
+  }
+
+  if (closedAt !== payload.length - 1 || !script.trim()) return null;
+  return { bin, flags, script };
+}
+
+/**
+ * Checks whether a command contains an embedded newline INSIDE a quoted string
+ * (e.g. `node -e "\nconsole.log(1);\n"`) as opposed to newlines separating
+ * top-level shell commands (`cd web\nnpm test`).
+ */
+export function hasNewlineInsideQuotes(command: string): boolean {
+  let quote: '"' | "'" | null = null;
+  let atLineStart = true;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote === "'") {
+      if (ch === "\n" || ch === "\r") return true;
+      if (ch === "'") {
+        if (command[i + 1] === "'") i++;
+        else quote = null;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\n" || ch === "\r") return true;
+      if (ch === "\\") {
+        let bs = 0;
+        while (i + bs < command.length && command[i + bs] === "\\") bs++;
+        if (command[i + bs] === '"') {
+          i += bs;
+          if (bs % 2 === 0) quote = null;
+          continue;
+        }
+        i += bs - 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r") {
+      atLineStart = true;
+      continue;
+    }
+    if (atLineStart) {
+      if (ch === " " || ch === "\t") continue;
+      atLineStart = false;
+      const rest = command.slice(i);
+      if (rest.startsWith("::") || /^@?rem(?:\s|$)/i.test(rest)) {
+        while (i < command.length && command[i] !== "\n" && command[i] !== "\r") {
+          i++;
+        }
+        i--;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      quote = '"';
+      continue;
+    }
+    if (ch === "'") {
+      // cmd.exe does not treat `'` as a quote delimiter; only open a single-quoted
+      // span when preceded by start-of-string/whitespace/`=` (never mid-word
+      // contractions like `don't`) AND closed by a matching `'` later in the command.
+      const prev = i > 0 ? command[i - 1]! : "";
+      if ((i === 0 || /[\s=]/.test(prev)) && command.indexOf("'", i + 1) !== -1) {
+        quote = "'";
+      }
+    }
+  }
+  return false;
+}
+
+const WINDOWS_CMD_BUILTINS = new Set([
+  "assoc",
+  "break",
+  "call",
+  "cd",
+  "chdir",
+  "cls",
+  "color",
+  "copy",
+  "date",
+  "del",
+  "dir",
+  "echo",
+  "endlocal",
+  "erase",
+  "exit",
+  "for",
+  "ftype",
+  "goto",
+  "if",
+  "md",
+  "mkdir",
+  "mklink",
+  "move",
+  "path",
+  "pause",
+  "popd",
+  "prompt",
+  "pushd",
+  "rd",
+  "rem",
+  "ren",
+  "rename",
+  "rmdir",
+  "set",
+  "setlocal",
+  "shift",
+  "start",
+  "time",
+  "title",
+  "type",
+  "ver",
+  "verify",
+  "vol",
+]);
+
+const DIRECT_FORBIDDEN_UNQUOTED_RE = /[|&;><()`$%]/;
+
+/**
+ * Parses a single direct executable invocation whose arguments contain embedded
+ * newlines inside quotes (e.g. `node -e "\nconst x = 42;\nconsole.log(\`val=${x}\`);\n"`)
+ * using Windows CommandLineToArgvW backslash-before-quote rules, so it can be
+ * spawned directly (`shell: false`) without cmd.exe truncation or PowerShell
+ * double-quote interpolation. Returns `null` if any unquoted shell operator is present.
+ */
+export function parseDirectMultilineCommand(
+  command: string,
+): { bin: string; args: string[] } | null {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  const tokens: string[] = [];
+  let i = 0;
+
+  while (i < trimmed.length) {
+    while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "\t")) i++;
+    if (i >= trimmed.length) break;
+    if (trimmed[i] === "\r" || trimmed[i] === "\n") return null;
+
+    let tok = "";
+    let quote: '"' | "'" | null = null;
+    while (i < trimmed.length) {
+      const ch = trimmed[i]!;
+      if (quote === null) {
+        if (ch === " " || ch === "\t") break;
+        if (ch === "\r" || ch === "\n") return null;
+        if (DIRECT_FORBIDDEN_UNQUOTED_RE.test(ch)) return null;
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          i++;
+          continue;
+        }
+        tok += ch;
+        i++;
+        continue;
+      }
+      if (quote === "'") {
+        if (ch === "'") {
+          quote = null;
+          i++;
+          continue;
+        }
+        tok += ch;
+        i++;
+        continue;
+      }
+      // Double-quoted: follow Windows CommandLineToArgvW backslash-before-quote rules
+      if (ch === "\\") {
+        let bs = 0;
+        while (i + bs < trimmed.length && trimmed[i + bs] === "\\") bs++;
+        if (trimmed[i + bs] === '"') {
+          tok += "\\".repeat(Math.floor(bs / 2));
+          if (bs % 2 === 1) {
+            tok += '"';
+          } else {
+            quote = null;
+          }
+          i += bs + 1;
+          continue;
+        }
+        tok += "\\".repeat(bs);
+        i += bs;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        i++;
+        continue;
+      }
+      tok += ch;
+      i++;
+    }
+    if (quote !== null) return null;
+    tokens.push(tok);
+  }
+
+  if (tokens.length === 0) return null;
+  const bin = tokens[0]!;
+  if (!bin) return null;
+  // Never spawn `.cmd`/`.bat` files with `shell: false` (Node >=18.20 / 20.12 / 22+ throws EINVAL).
+  if (/\.(?:cmd|bat)$/i.test(bin)) return null;
+  const base = path.win32.basename(bin).toLowerCase().replace(/\.exe$/, "");
+  if (WINDOWS_CMD_BUILTINS.has(base) || WINDOWS_BATCH_SHIMS.has(base)) return null;
+  return { bin, args: tokens.slice(1) };
+}
+
+const WINDOWS_BATCH_SHIMS = new Set([
+  "npm",
+  "npx",
+  "pnpm",
+  "pnpx",
+  "yarn",
+  "yarnpkg",
+  "corepack",
+  "tsc",
+  "tsx",
+  "eslint",
+  "prettier",
+  "vitest",
+  "jest",
+  "biome",
+  "next",
+  "vite",
+  "astro",
+  "nuxt",
+  "ng",
+  "nx",
+  "turbo",
+  "playwright",
+  "cypress",
+]);
+
+function escapeBatchStrayPercents(line: string): string {
+  // Preserve already-doubled `%%` and valid `%ENV_VAR%` references; double stray
+  // single `%` (including multi-`%` format strings like `"%H %s"` or `"%h - %s (%an)"`)
+  // so cmd.exe batch files don't strip or expand them.
+  let out = "";
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] !== "%") {
+      out += line[i]!;
+      continue;
+    }
+    if (line[i + 1] === "%") {
+      out += "%%";
+      i++;
+      continue;
+    }
+    const envMatch = /^%(?:[A-Za-z_][A-Za-z0-9_]*|(?:Common)?ProgramFiles\(x86\))%/i.exec(
+      line.slice(i),
+    );
+    if (envMatch) {
+      out += envMatch[0]!;
+      i += envMatch[0]!.length - 1;
+      continue;
+    }
+    out += "%%";
+  }
+  return out;
+}
+
+function prefixCallForWindowsBatchShims(line: string): string {
+  // Prefix `call ` on known `.cmd`/`.bat` shims (bare, path-qualified, or quoted)
+  // at statement starts or after `&&` / `||` / `&` (outside quotes) so calling a
+  // batch shim on line 1 returns control to line 2 in a temporary .cmd batch file.
+  let out = "";
+  let inQuotes = false;
+  let atStmtStart = true;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (!inQuotes && atStmtStart) {
+      if (ch === " " || ch === "\t") {
+        out += ch;
+        continue;
+      }
+
+      let cursor = i;
+      let atPrefix = "";
+      if (line[cursor] === "@") {
+        atPrefix = "@";
+        cursor++;
+        while (cursor < line.length && (line[cursor] === " " || line[cursor] === "\t")) {
+          atPrefix += line[cursor]!;
+          cursor++;
+        }
+      }
+
+      let rawTok = "";
+      if (cursor < line.length && line[cursor] === '"') {
+        const closeQuote = line.indexOf('"', cursor + 1);
+        if (closeQuote !== -1) {
+          const tailMatch = /^[^\s&|><()]*/.exec(line.slice(closeQuote + 1));
+          const end = closeQuote + 1 + (tailMatch ? tailMatch[0]!.length : 0);
+          rawTok = line.slice(cursor, end);
+        }
+      } else if (cursor < line.length) {
+        const tokMatch = /^([^\s&|><()"]+)/.exec(line.slice(cursor));
+        if (tokMatch) {
+          rawTok = tokMatch[1]!;
+        }
+      }
+
+      if (rawTok) {
+        const unquoted = rawTok.replace(/"/g, "");
+        const base = path.win32.basename(unquoted).toLowerCase();
+        const baseNoExt = base.replace(/\.(?:cmd|bat)$/i, "");
+        const isCallKeyword = unquoted.toLowerCase() === "call";
+        if (
+          !isCallKeyword &&
+          (WINDOWS_BATCH_SHIMS.has(baseNoExt) || /\.(?:cmd|bat)$/i.test(base))
+        ) {
+          out += `${atPrefix}call ${rawTok}`;
+        } else {
+          out += `${atPrefix}${rawTok}`;
+        }
+        i = cursor + rawTok.length - 1;
+        atStmtStart = false;
+        continue;
+      }
+
+      if (atPrefix) {
+        out += atPrefix;
+        i = cursor - 1;
+        atStmtStart = false;
+        continue;
+      }
+      atStmtStart = false;
+    }
+
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      out += ch;
+      continue;
+    }
+    if (!inQuotes && (ch === "&" || ch === "|")) {
+      if (line[i + 1] === ch) {
+        out += ch + ch;
+        i++;
+        atStmtStart = true;
+        continue;
+      }
+      if (ch === "&") {
+        out += ch;
+        atStmtStart = true;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function isCmdCommentOrEmptyLine(trimmed: string): boolean {
+  return !trimmed || trimmed.startsWith("::") || /^@?rem(?:\s|$)/i.test(trimmed);
+}
+
+function isCmdBlockOpenParen(line: string, parenIdx: number, stmtStart: number): boolean {
+  const stmtPrefix = line.slice(stmtStart, parenIdx).trim();
+  if (!stmtPrefix || stmtPrefix === "@") return true;
+  if (/(?:^|[\s)])(?:else|do)$/i.test(stmtPrefix)) return true;
+  if (/^(?:else\s+)?@?if\b/i.test(stmtPrefix)) return true;
+  if (/^@?for\b.*\bin$/i.test(stmtPrefix)) return true;
+  return false;
+}
+
+function countCmdUnquotedClosingParens(lines: readonly string[], startIndex: number): number {
+  let count = 0;
+  for (let idx = startIndex; idx < lines.length; idx++) {
+    const rawLine = lines[idx]!;
+    if (isCmdCommentOrEmptyLine(rawLine.trim())) continue;
+    let inQuotes = false;
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i]!;
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        continue;
+      }
+      if (!inQuotes) {
+        if (ch === "^" && i + 1 < rawLine.length) {
+          i++;
+          continue;
+        }
+        if (ch === ")") count++;
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * Builds a fail-fast Windows `.cmd` batch script for non-PowerShell multiline
+ * commands (`cd packages/web\nnpm run build && npm test`, `set FOO=bar\necho %FOO%`,
+ * `echo ok 2>nul\necho step2`) so they run natively in `cmd.exe` on ALL Windows
+ * hosts (including Windows PowerShell 5.1 machines where `&&`/`||` fail in PS)
+ * without silent line truncation or silent earlier-line failure masking.
+ */
+export function buildWindowsCmdBatchScript(command: string): string {
+  const rawLines = command.trim().split(/\r?\n/);
+  const out: string[] = ["@echo off"];
+  let parenDepth = 0;
+
+  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+    const rawLine = rawLines[lineIdx]!;
+    const trimmed = rawLine.trim();
+    if (isCmdCommentOrEmptyLine(trimmed)) {
+      out.push(rawLine);
+      continue;
+    }
+
+    const processed = prefixCallForWindowsBatchShims(escapeBatchStrayPercents(rawLine));
+    out.push(processed);
+
+    // Track unquoted parenthesized command blocks (`if (...)`, `( ... )`, `for ... do (...)`)
+    // and `^` line continuations without letting literal `(` in arguments like `echo (hello`
+    // stick `parenDepth` at 1 and suppress subsequent fail-fast checks.
+    let inQuotes = false;
+    let stmtStart = 0;
+    let nextDepth = parenDepth;
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i]!;
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        continue;
+      }
+      if (!inQuotes) {
+        if (ch === "^" && i + 1 < rawLine.length) {
+          i++;
+          continue;
+        }
+        if (ch === "&" || ch === "|") {
+          stmtStart = i + 1;
+          continue;
+        }
+        if (ch === "(") {
+          if (isCmdBlockOpenParen(rawLine, i, stmtStart)) {
+            nextDepth++;
+            stmtStart = i + 1;
+          }
+          continue;
+        }
+        if (ch === ")") {
+          if (nextDepth > 0) {
+            nextDepth--;
+            stmtStart = i + 1;
+          }
+        }
+      }
+    }
+    if (nextDepth > 0) {
+      const remainingCloseParens = countCmdUnquotedClosingParens(rawLines, lineIdx + 1);
+      parenDepth = Math.min(nextDepth, remainingCloseParens);
+    } else {
+      parenDepth = 0;
+    }
+
+    const continuesLine = /\^\s*$/.test(rawLine);
+    const isLabel = /^:[A-Za-z0-9_.-]+$/.test(trimmed);
+    if (parenDepth === 0 && !continuesLine && !isLabel) {
+      out.push("if %ERRORLEVEL% neq 0 exit /b %ERRORLEVEL%");
+    }
+  }
+
+  return `${out.join("\r\n")}\r\n`;
+}
+
+let tempScriptSeq = 0;
+
+async function runPowerShellScript(
+  psExecutable: string,
+  extraFlags: readonly string[],
+  fullScript: string,
+  useEncoded: boolean,
+  options: ExecOptions,
+): Promise<ExecResult> {
+  const baseFlags = mergeWindowsPowerShellFlags(extraFlags);
+
+  if (!useEncoded) {
+    return spawnAndCollect(
+      psExecutable,
+      [...baseFlags, "-Command", fullScript],
+      false,
+      options,
+    );
+  }
+
+  const encoded = encodePowerShellCommand(fullScript);
+  if (encoded.length <= MAX_PS_ENCODED_COMMAND_CHARS) {
+    return spawnAndCollect(
+      psExecutable,
+      [...baseFlags, "-EncodedCommand", encoded],
+      false,
+      options,
+    );
+  }
+
+  // Fallback for oversized multiline scripts (> ~10.5 KB) that would exceed
+  // Windows CreateProcess's 32,767-char command-line limit under UTF-16LE Base64.
+  const tmpPs1 = path.join(
+    os.tmpdir(),
+    `agy-fast-ps-${process.pid}-${Date.now()}-${tempScriptSeq++}.ps1`,
+  );
+  try {
+    // UTF-8 with BOM ensures Windows PowerShell 5.1 decodes Unicode scripts accurately
+    await fs.writeFile(tmpPs1, `\uFEFF${fullScript}\r\n`, "utf8");
+    const fileFlags = baseFlags.some((f) => isExecutionPolicyFlag(f))
+      ? baseFlags
+      : [...baseFlags, "-ExecutionPolicy", "Bypass"];
+    return await spawnAndCollect(
+      psExecutable,
+      [...fileFlags, "-File", tmpPs1],
+      false,
+      options,
+    );
+  } finally {
+    await fs.rm(tmpPs1, { force: true }).catch(() => {});
+  }
+}
+
+async function runWindowsMultilineCmdBatch(
+  command: string,
+  options: ExecOptions,
+): Promise<ExecResult> {
+  const tmpCmd = path.join(
+    os.tmpdir(),
+    `agy-fast-cmd-${process.pid}-${Date.now()}-${tempScriptSeq++}.cmd`,
+  );
+  const cmdExe = process.env.ComSpec || getWindowsSystem32Binary("cmd.exe").bin;
+  try {
+    await fs.writeFile(tmpCmd, buildWindowsCmdBatchScript(command), "utf8");
+    return await spawnAndCollect(cmdExe, ["/d", "/c", tmpCmd], false, options);
+  } finally {
+    await fs.rm(tmpCmd, { force: true }).catch(() => {});
+  }
 }
 
 let cachedWindowsPowerShell: WindowsPowerShellBin | null | undefined;
@@ -871,6 +1872,104 @@ export function withNonInteractiveGitEnv(
   return result;
 }
 
+export type WindowsShellRoute =
+  | {
+      kind: "explicit-ps-single";
+      requestedBin: WindowsPowerShellBin;
+      script: string;
+      effectiveCommand: string;
+    }
+  | {
+      kind: "explicit-ps-multiline";
+      requestedBin: WindowsPowerShellBin;
+      bin: string;
+      flags: string[];
+      script: string;
+    }
+  | { kind: "explicit-ps-multiline-error"; error: string }
+  | { kind: "powershell"; command: string; isMultiline: boolean }
+  | { kind: "direct-multiline"; bin: string; args: string[] }
+  | { kind: "direct-multiline-error"; error: string }
+  | { kind: "cmd-multiline-batch"; command: string }
+  | { kind: "cmd-single"; command: string };
+
+/**
+ * Classifies how a Windows shell command should be executed (explicit direct
+ * PowerShell, auto-detected PowerShell, direct multiline `shell: false`,
+ * fail-fast `.cmd` batch file, or single-line `cmd.exe`).
+ */
+export function planWindowsShellRoute(command: string): WindowsShellRoute {
+  const effectiveCommand = unwrapTrivialWindowsPowerShellCommand(command).trim();
+  const isMultiline = hasEmbeddedNewline(effectiveCommand);
+
+  // 1. Standalone single-line explicit `powershell`/`pwsh -Command ...` (#81)
+  if (!isMultiline) {
+    const explicitPs = extractExplicitWindowsPowerShellInvocation(effectiveCommand);
+    if (explicitPs) {
+      return {
+        kind: "explicit-ps-single",
+        requestedBin: explicitPs.requestedBin,
+        script: explicitPs.script,
+        effectiveCommand,
+      };
+    }
+  }
+
+  // 2. Explicit `pwsh`/`powershell` invocation with embedded newlines must NEVER
+  // pass multiline quoted PowerShell scripts to cmd.exe (which truncates at `\n`).
+  // Multi-command scripts whose lines are complete single-line commands (e.g.
+  // `pwsh --version\nnode --version`, `pwsh -File build.ps1\nnpm test`,
+  // `powershell -NoProfile -Command "Get-Date"\necho DONE`) fall through to
+  // step 4 (`cmd-multiline-batch`).
+  if (isMultiline && EXPLICIT_POWERSHELL_INVOCATION_RE.test(effectiveCommand)) {
+    const parsedExplicit = parseExplicitMultilinePowerShell(effectiveCommand);
+    if (parsedExplicit) {
+      const requestedBin: WindowsPowerShellBin = parsedExplicit.bin
+        .toLowerCase()
+        .startsWith("pwsh")
+        ? "pwsh"
+        : "powershell.exe";
+      return {
+        kind: "explicit-ps-multiline",
+        requestedBin,
+        bin: parsedExplicit.bin,
+        flags: parsedExplicit.flags,
+        script: parsedExplicit.script,
+      };
+    }
+    if (hasNewlineInsideQuotes(effectiveCommand)) {
+      return {
+        kind: "explicit-ps-multiline-error",
+        error:
+          "Multiline explicit PowerShell invocation with outer shell chaining is not supported on Windows; pass the PowerShell script directly without wrapping it in `pwsh -Command`.",
+      };
+    }
+  }
+
+  // 3. PowerShell-syntax commands (single-line or multiline)
+  if (needsPowerShellOnWindows(effectiveCommand)) {
+    return { kind: "powershell", command: effectiveCommand, isMultiline };
+  }
+
+  // 4. Non-PowerShell multiline commands: never pass raw newlines to `cmd.exe /c`
+  if (isMultiline) {
+    if (hasNewlineInsideQuotes(effectiveCommand)) {
+      const direct = parseDirectMultilineCommand(effectiveCommand);
+      if (direct) {
+        return { kind: "direct-multiline", bin: direct.bin, args: direct.args };
+      }
+      return {
+        kind: "direct-multiline-error",
+        error:
+          "Multiline quoted arguments combined with shell operators are not supported by cmd.exe on Windows; use a script file or PowerShell syntax.",
+      };
+    }
+    return { kind: "cmd-multiline-batch", command: effectiveCommand };
+  }
+
+  return { kind: "cmd-single", command: effectiveCommand };
+}
+
 export async function runShellCommandAsync(
   command: string,
   options: ExecOptions,
@@ -880,35 +1979,83 @@ export async function runShellCommandAsync(
     env: withNonInteractiveGitEnv(options.env),
   };
   if (process.platform === "win32") {
-    const effectiveCommand = unwrapTrivialWindowsPowerShellCommand(command);
-    const explicitPs = extractExplicitWindowsPowerShellInvocation(effectiveCommand);
-    if (explicitPs) {
-      const explicitExecPath = await resolveExplicitWindowsPowerShellExecPath(
-        explicitPs.requestedBin,
-      );
-      if (explicitExecPath) {
-        const utf8Command = buildPowerShellUtf8Command(explicitPs.script);
-        return spawnAndCollect(
+    const route = planWindowsShellRoute(command);
+    switch (route.kind) {
+      case "explicit-ps-single": {
+        const explicitExecPath = await resolveExplicitWindowsPowerShellExecPath(
+          route.requestedBin,
+        );
+        if (explicitExecPath) {
+          const utf8Command = buildPowerShellUtf8Command(route.script);
+          return runPowerShellScript(
+            explicitExecPath,
+            [],
+            utf8Command,
+            false,
+            effectiveOptions,
+          );
+        }
+        return spawnAndCollect(route.effectiveCommand, [], true, effectiveOptions);
+      }
+      case "explicit-ps-multiline": {
+        const explicitExecPath =
+          (await resolveExplicitWindowsPowerShellExecPath(route.requestedBin)) ??
+          route.bin;
+        const scriptBody = buildPowerShellUtf8Command(route.script);
+        return runPowerShellScript(
           explicitExecPath,
-          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
-          false,
+          route.flags,
+          scriptBody,
+          true,
           effectiveOptions,
         );
       }
-    }
-    if (needsPowerShellOnWindows(effectiveCommand)) {
-      const psBin = await resolveWindowsPowerShell();
-      if (psBin) {
-        const utf8Command = buildPowerShellUtf8Command(effectiveCommand);
-        return spawnAndCollect(
-          cachedWindowsPowerShellExecPath ?? psBin,
-          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
-          false,
-          effectiveOptions,
-        );
+      case "explicit-ps-multiline-error":
+      case "direct-multiline-error":
+        return {
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          durationMs: 0,
+          stdout: "",
+          stderr: "",
+          truncated: false,
+          error: route.error,
+        };
+      case "powershell": {
+        const psBin = await resolveWindowsPowerShell();
+        if (psBin) {
+          const utf8Command = buildPowerShellUtf8Command(route.command);
+          return runPowerShellScript(
+            cachedWindowsPowerShellExecPath ?? psBin,
+            [],
+            utf8Command,
+            route.isMultiline,
+            effectiveOptions,
+          );
+        }
+        if (route.isMultiline) {
+          return {
+            exitCode: null,
+            signal: null,
+            timedOut: false,
+            durationMs: 0,
+            stdout: "",
+            stderr: "",
+            truncated: false,
+            error:
+              "Multiline PowerShell command requires pwsh or powershell.exe on Windows, which was not found.",
+          };
+        }
+        return spawnAndCollect(route.command, [], true, effectiveOptions);
       }
+      case "direct-multiline":
+        return spawnAndCollect(route.bin, route.args, false, effectiveOptions);
+      case "cmd-multiline-batch":
+        return runWindowsMultilineCmdBatch(route.command, effectiveOptions);
+      case "cmd-single":
+        return spawnAndCollect(route.command, [], true, effectiveOptions);
     }
-    return spawnAndCollect(effectiveCommand, [], true, effectiveOptions);
   }
   return spawnAndCollect(command, [], true, effectiveOptions);
 }
