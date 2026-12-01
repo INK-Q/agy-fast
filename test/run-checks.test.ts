@@ -5,8 +5,11 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { runChecks } from "../src/tools/run-checks.js";
 import {
+  WATCH_MODE_TIMEOUT_HINT,
+  buildNonInteractiveCheckEnv,
   buildPowerShellUtf8Command,
   decodeProcessOutput,
+  detectWatchModeHint,
   execBinaryAsync,
   extractExplicitWindowsPowerShellInvocation,
   formatPowerShellCommand,
@@ -1311,5 +1314,249 @@ describe("run_checks", () => {
       else process.env.GEMINI_HOME = prevGeminiHome;
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("defaults CI=1 when unset and preserves explicit CI values with platform-aware casing", async () => {
+    const base: NodeJS.ProcessEnv = { CUSTOM_VAR: "keep" };
+    const defaulted = buildNonInteractiveCheckEnv(base);
+    assert.equal(defaulted.CUSTOM_VAR, "keep");
+    assert.equal(defaulted.CI, "1");
+    assert.equal(base.CI, undefined);
+
+    assert.equal(buildNonInteractiveCheckEnv({ CI: undefined }).CI, "1");
+    assert.equal(buildNonInteractiveCheckEnv({ CI: "" }).CI, "");
+    assert.equal(buildNonInteractiveCheckEnv({ CI: "0" }).CI, "0");
+    assert.equal(buildNonInteractiveCheckEnv({ CI: "false" }).CI, "false");
+    assert.equal(buildNonInteractiveCheckEnv({ CI: "custom" }).CI, "custom");
+
+    for (const platform of ["linux", "darwin", "win32"] as const) {
+      assert.equal(buildNonInteractiveCheckEnv({ CI: "" }, platform).CI, "");
+      assert.equal(buildNonInteractiveCheckEnv({ CI: "0" }, platform).CI, "0");
+    }
+
+    // POSIX is case-sensitive: lowercase `ci` must NOT suppress `CI=1`
+    for (const posixPlatform of ["linux", "darwin"] as const) {
+      const posixLower = buildNonInteractiveCheckEnv({ ci: "0" }, posixPlatform);
+      assert.equal(posixLower.ci, "0");
+      assert.equal(posixLower.CI, "1");
+    }
+
+    // Windows is case-insensitive: lowercase `ci` (including empty string) suppresses `CI=1`
+    const winLowerZero = buildNonInteractiveCheckEnv({ ci: "0" }, "win32");
+    assert.equal(winLowerZero.ci, "0");
+    assert.equal(winLowerZero.CI, undefined);
+
+    const winLowerEmpty = buildNonInteractiveCheckEnv({ ci: "" }, "win32");
+    assert.equal(winLowerEmpty.ci, "");
+    assert.equal(winLowerEmpty.CI, undefined);
+
+    const winLowerUndef = buildNonInteractiveCheckEnv({ ci: undefined }, "win32");
+    assert.equal(winLowerUndef.CI, "1");
+
+    const prevCI = process.env.CI;
+    try {
+      delete process.env.CI;
+      const defaultRes = await runChecks({
+        outputMode: "full",
+        commands: [
+          {
+            name: "ci-default",
+            command: `${nodeBin} -e "console.log('CI=' + process.env.CI)"`,
+          },
+        ],
+      });
+      assert.equal(defaultRes.isError, false);
+      assert.match(defaultRes.text, /CI=1/);
+
+      process.env.CI = "custom";
+      const explicitRes = await runChecks({
+        outputMode: "full",
+        commands: [
+          {
+            name: "ci-explicit",
+            command: `${nodeBin} -e "console.log('CI=' + process.env.CI)"`,
+          },
+        ],
+      });
+      assert.equal(explicitRes.isError, false);
+      assert.match(explicitRes.text, /CI=custom/);
+    } finally {
+      if (prevCI === undefined) delete process.env.CI;
+      else process.env.CI = prevCI;
+    }
+  });
+
+  it("detects watch/dev-server commands accurately without false positives and emits a timeout hint in compact and full modes", async () => {
+    for (const watchCmd of [
+      "vitest",
+      "vitest && echo run",
+      "npx vitest",
+      "npx vitest src/a.test.ts",
+      "pnpm exec vitest",
+      "pnpm dlx vitest",
+      "yarn vitest",
+      "yarn dlx vitest",
+      "bunx vitest",
+      "bun x vitest",
+      "npm exec -- vitest",
+      "./node_modules/.bin/vitest",
+      ".\\node_modules\\.bin\\vitest.cmd",
+      "CI=0 vitest",
+      "jest --watch",
+      "jest --watchAll",
+      "tsc -w",
+      "tsc --watch",
+      "esbuild src/index.ts --watch",
+      "echo ok && tsc -w",
+      "echo ok; vitest",
+      "false || tsc -w",
+      "vitest | cat",
+      "echo ok\nvitest",
+      "webpack --watch",
+      "webpack -w",
+      "webpack --watch-files src/",
+      "rollup -w",
+      "vite build -w",
+      "swc src -d dist -w",
+      "mocha -w",
+      "sass -w src:dist",
+      "tailwindcss -w",
+      "vite dev",
+      "next dev",
+      "nuxt dev",
+      "astro dev",
+      "remix dev",
+      "nodemon src/index.ts",
+      "cargo watch -x test",
+      "cargo +nightly watch -x test",
+      "pytest-watch",
+      "ptw",
+      "tsx watch src/server.ts",
+      `${nodeBin} -e "setTimeout(()=>{}, 5000)" -- --watch`,
+    ]) {
+      assert.equal(
+        detectWatchModeHint(watchCmd),
+        WATCH_MODE_TIMEOUT_HINT,
+        `expected watch hint for: ${watchCmd}`,
+      );
+    }
+
+    for (const nonWatchCmd of [
+      // Jest -w is --maxWorkers, NOT --watch
+      "jest -w 2",
+      "jest --ci -w 50%",
+      "npx jest -w 4",
+      "yarn jest -w 2",
+      // Shell operators isolate segments so `-w` on later non-watch tools does not leak
+      "tsc --noEmit && git diff -w",
+      "tsc --noEmit && rg -w foo src/",
+      "tsc --noEmit; grep -w foo src/",
+      // Negated / false values including quoted forms
+      "tsc -w=false",
+      "tsc -w=0",
+      'tsc -w="false"',
+      "tsc -w='0'",
+      "tsc -w false",
+      "vitest --watch=false",
+      'vitest --watch="false"',
+      "vitest --watch='false'",
+      "vitest --watch=0",
+      'vitest --watch="0"',
+      "vitest --watch='0'",
+      "vitest --watch false",
+      "vitest --no-watch",
+      "jest --watch=false",
+      "jest --watchAll=false",
+      'jest --watchAll="false"',
+      "jest --no-watch",
+      // `vitest` in arguments, paths, or script names (not command-head)
+      "eslint vitest.config.ts",
+      "tsc --noEmit vitest.config.ts",
+      "cd /tmp/vitest-demo && cargo build",
+      "npm run test:vitest",
+      "pnpm run test:vitest",
+      "yarn run test:vitest",
+      'echo "vitest && tsc -w"',
+      "echo 'vitest' && cargo test",
+      // Non-watch vitest subcommands and flags
+      "vitest typecheck",
+      "vitest list",
+      "vitest run",
+      "vitest bench",
+      "vitest related src/index.ts",
+      "npx vitest --run",
+      "pnpm exec vitest run",
+      "./node_modules/.bin/vitest typecheck",
+      "vitest -c vitest.config.ts run",
+      "vitest --version",
+      "vitest -v",
+      "vitest --help",
+      "vitest -h",
+      // Other non-watch tools
+      "prettier -w src/",
+      "npm -w packages/a run build",
+      "pnpm -w test",
+      "npm test",
+      "tsc --noEmit",
+      "rg -w foo src/",
+      `${nodeBin} -e "setTimeout(()=>{}, 5000)"`,
+    ]) {
+      assert.equal(
+        detectWatchModeHint(nonWatchCmd),
+        null,
+        `expected no watch hint for: ${nonWatchCmd}`,
+      );
+    }
+
+    const compactRes = await runChecks(
+      {
+        outputMode: "compact",
+        timeoutSec: 5,
+        commands: [
+          {
+            name: "watch-hang",
+            command: `${nodeBin} -e "setTimeout(() => {}, 5000)" -- --watch`,
+          },
+        ],
+      },
+      400,
+    );
+    assert.equal(compactRes.isError, false);
+    assert.match(compactRes.text, /TIMEOUT/);
+    assert.ok(compactRes.text.includes(WATCH_MODE_TIMEOUT_HINT));
+
+    const fullRes = await runChecks(
+      {
+        outputMode: "full",
+        timeoutSec: 5,
+        commands: [
+          {
+            name: "watch-hang-full",
+            command: `${nodeBin} -e "setTimeout(() => {}, 5000)" -- --watch`,
+          },
+        ],
+      },
+      400,
+    );
+    assert.equal(fullRes.isError, false);
+    assert.match(fullRes.text, /TIMEOUT/);
+    assert.ok(fullRes.text.includes(WATCH_MODE_TIMEOUT_HINT));
+
+    const normalRes = await runChecks(
+      {
+        outputMode: "compact",
+        timeoutSec: 5,
+        commands: [
+          {
+            name: "plain-hang",
+            command: `${nodeBin} -e "setTimeout(() => {}, 5000)"`,
+          },
+        ],
+      },
+      400,
+    );
+    assert.equal(normalRes.isError, false);
+    assert.match(normalRes.text, /TIMEOUT/);
+    assert.ok(!normalRes.text.includes(WATCH_MODE_TIMEOUT_HINT));
   });
 });
