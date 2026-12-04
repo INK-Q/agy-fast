@@ -44,6 +44,47 @@ describe("batch_search", () => {
   }
 
   for (const forceNodeFallback of [false, true]) {
+    it(`preserves readable matches with warning on EACCES and keeps bad regex/glob fatal (forceNodeFallback=${forceNodeFallback})`, async () => {
+      if (process.platform === "win32" || process.getuid?.() === 0) return;
+      const permDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-perm-"));
+      try {
+        await fs.mkdir(path.join(permDir, "unreadable_dir"), { recursive: true });
+        await fs.writeFile(path.join(permDir, "ok.ts"), 'export const ok = "PERM_TOK";\n', "utf8");
+        await fs.writeFile(path.join(permDir, "secret.ts"), 'export const s = "PERM_TOK";\n', "utf8");
+        await fs.writeFile(path.join(permDir, "unreadable_dir", "x.ts"), 'export const x = "PERM_TOK";\n', "utf8");
+        await fs.chmod(path.join(permDir, "secret.ts"), 0o000);
+        await fs.chmod(path.join(permDir, "unreadable_dir"), 0o000);
+
+        const res = await runBatchSearch({
+          cwd: permDir,
+          queries: [{ type: "text", pattern: "PERM_TOK", outputMode: "files_with_matches" }],
+        }, { forceNodeFallback });
+        assert.equal(res.isError, false);
+        assert.match(res.text, /ok\.ts/);
+        assert.match(res.text, /\[warning: skipped unreadable file\(s\)\/dir\(s\) due to permission denied\]/);
+
+        const badRegex = await runBatchSearch({
+          cwd: permDir,
+          queries: [{ type: "regex", pattern: "[unclosed", outputMode: "count" }],
+        }, { forceNodeFallback });
+        assert.match(badRegex.text, /ERROR:/);
+
+        if (!forceNodeFallback) {
+          const badGlob = await runBatchSearch({
+            cwd: permDir,
+            queries: [{ type: "text", pattern: "PERM_TOK", glob: "{unclosed", outputMode: "count" }],
+          }, { forceNodeFallback: false });
+          assert.match(badGlob.text, /ERROR:/);
+        }
+      } finally {
+        await fs.chmod(path.join(permDir, "secret.ts"), 0o644).catch(() => {});
+        await fs.chmod(path.join(permDir, "unreadable_dir"), 0o755).catch(() => {});
+        await fs.rm(permDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  for (const forceNodeFallback of [false, true]) {
     it(`supports multiline content, file lists and counts (forceNodeFallback=${forceNodeFallback})`, async () => {
       const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-multiline-"));
       try {
@@ -85,6 +126,40 @@ describe("batch_search", () => {
       }
     });
   }
+
+  it("maintains hidden-file and glob parity between ripgrep and pure-Node fallback", async () => {
+    const globDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-glob-parity-"));
+    try {
+      await fs.mkdir(path.join(globDir, "src", ".nested"), { recursive: true });
+      await fs.writeFile(path.join(globDir, "a.js"), 'export const a = "PARITY_TOK";\n', "utf8");
+      await fs.writeFile(path.join(globDir, "b.ts"), 'export const b = "PARITY_TOK";\n', "utf8");
+      await fs.writeFile(path.join(globDir, ".hidden.js"), 'export const h = "PARITY_TOK";\n', "utf8");
+      await fs.writeFile(path.join(globDir, "src", "app.js"), 'export const s = "PARITY_TOK";\n', "utf8");
+      await fs.writeFile(path.join(globDir, "src", "app.test.js"), 'export const t = "PARITY_TOK";\n', "utf8");
+      await fs.writeFile(path.join(globDir, "src", ".nested", "n.js"), 'export const n = "PARITY_TOK";\n', "utf8");
+
+      const globs = [
+        undefined,
+        "*.js",
+        "**/*.js",
+        ".hidden.js",
+        "src/.nested/*.js",
+        "!*.js",
+        "{*.js,!*.ts}",
+        "{src/*.js,!**/*.test.js}",
+      ];
+      for (const glob of globs) {
+        const query = glob === undefined
+          ? { type: "text" as const, pattern: "PARITY_TOK", outputMode: "files_with_matches" as const }
+          : { type: "text" as const, pattern: "PARITY_TOK", glob, outputMode: "files_with_matches" as const };
+        const rgRes = await runBatchSearch({ cwd: globDir, queries: [query] }, { forceNodeFallback: false });
+        const nodeRes = await runBatchSearch({ cwd: globDir, queries: [query] }, { forceNodeFallback: true });
+        assert.equal(rgRes.text, nodeRes.text, `Parity mismatch for glob=${String(glob)}`);
+      }
+    } finally {
+      await fs.rm(globDir, { recursive: true, force: true });
+    }
+  });
 
   it("ranks fuzzy paths and optionally sorts glob results by newest mtime", async () => {
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-search-paths-"));
@@ -1701,6 +1776,41 @@ describe("batch_search", () => {
       assert.match(literalRes.text, /\.\.\. \[tip: for broad scans, use outputMode: "files_with_matches" or "count"\]/);
     } finally {
       await fs.rm(tipDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports AGY_FAST_SEARCH_ENGINE=auto|rg|node with parity and restores env cleanly", async () => {
+    const engDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-engine-"));
+    const prevEnv = process.env.AGY_FAST_SEARCH_ENGINE;
+    try {
+      await fs.writeFile(path.join(engDir, "target.ts"), 'export const x = "ENGINE_TOK";\n', "utf8");
+      await fs.writeFile(path.join(engDir, "other.ts"), 'export const y = "ENGINE_TOK";\n', "utf8");
+
+      const modes = ["auto", "rg", "node", "invalid_value"] as const;
+      const singleResults: string[] = [];
+      const dirResults: string[] = [];
+      for (const mode of modes) {
+        process.env.AGY_FAST_SEARCH_ENGINE = mode;
+        const sf = await runBatchSearch({
+          cwd: engDir,
+          queries: [{ type: "text", pattern: "ENGINE_TOK", path: "target.ts" }],
+        });
+        assert.equal(sf.isError, false);
+        singleResults.push(sf.text);
+
+        const dir = await runBatchSearch({
+          cwd: engDir,
+          queries: [{ type: "text", pattern: "ENGINE_TOK", outputMode: "count" }],
+        });
+        assert.equal(dir.isError, false);
+        dirResults.push(dir.text);
+      }
+      assert.ok(singleResults.every((t) => t === singleResults[0]));
+      assert.ok(dirResults.every((t) => t === dirResults[0]));
+    } finally {
+      if (prevEnv === undefined) delete process.env.AGY_FAST_SEARCH_ENGINE;
+      else process.env.AGY_FAST_SEARCH_ENGINE = prevEnv;
+      await fs.rm(engDir, { recursive: true, force: true });
     }
   });
 });

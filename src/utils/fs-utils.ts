@@ -309,6 +309,7 @@ export interface WalkResult {
   truncated: boolean;
   timedOut?: boolean;
   dirsTruncated?: boolean;
+  permissionDeniedCount?: number;
 }
 
 export async function walkFiles(
@@ -339,6 +340,7 @@ export async function walkFiles(
   let filesTruncated = false;
   let timedOut = false;
   let dirsTruncated = false;
+  let permissionDeniedCount = 0;
   let visitedDirs = 0;
 
   // Global concurrency semaphore caps simultaneous fs.readdir calls across all
@@ -396,6 +398,7 @@ export async function walkFiles(
 
   type ReadDirOutcome =
     | { status: "scanned"; entries: Dirent[] }
+    | { status: "eacces" }
     | { status: "error" }
     | { status: "dirs_limit" }
     | { status: "timed_out" }
@@ -425,7 +428,11 @@ export async function walkFiles(
     try {
       const entries = await fs.readdir(dir, { withFileTypes: true });
       return { status: "scanned", entries };
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "EACCES" || code === "EPERM") {
+        return { status: "eacces" };
+      }
       return { status: "error" };
     } finally {
       activeReaddirs--;
@@ -439,7 +446,7 @@ export async function walkFiles(
   };
 
   interface DirScanResult {
-    status: "scanned" | "error" | "dirs_limit" | "timed_out" | "stopped";
+    status: "scanned" | "eacces" | "error" | "dirs_limit" | "timed_out" | "stopped";
     localFiles: string[];
     subdirs: Array<{ abs: string; rel: string }>;
   }
@@ -511,6 +518,10 @@ export async function walkFiles(
     if (res.status === "stopped") {
       return false;
     }
+    if (res.status === "eacces") {
+      permissionDeniedCount++;
+      return true;
+    }
     if (res.status === "error") {
       return true;
     }
@@ -574,5 +585,6 @@ export async function walkFiles(
     truncated,
     ...(timedOut ? { timedOut: true } : {}),
     ...(dirsTruncated ? { dirsTruncated: true } : {}),
+    ...(permissionDeniedCount > 0 ? { permissionDeniedCount } : {}),
   };
 }

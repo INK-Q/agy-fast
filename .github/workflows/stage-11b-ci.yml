@@ -1,0 +1,68 @@
+name: Stage 11B CI Verification
+
+on:
+  push:
+    branches:
+      - ci/stage-11b-verification
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Record environment
+        run: |
+          mkdir -p ci-results
+          {
+            echo "os=$(uname -a)"
+            echo "node=$(node -v)"
+            echo "npm=$(npm -v)"
+            echo "commit=$(git rev-parse HEAD)"
+          } | tee ci-results/env.txt
+
+      - name: Install dependencies (npm ci)
+        run: |
+          set -o pipefail
+          npm ci 2>&1 | tee ci-results/npm-ci.log
+          echo "npm_ci_exit=0" >> ci-results/exit-codes.txt
+
+      - name: Typecheck
+        run: |
+          set -o pipefail
+          npm run typecheck 2>&1 | tee ci-results/typecheck.log
+          echo "typecheck_exit=0" >> ci-results/exit-codes.txt
+
+      - name: Build
+        run: |
+          set -o pipefail
+          npm run build 2>&1 | tee ci-results/build.log
+          echo "build_exit=0" >> ci-results/exit-codes.txt
+          sha256sum dist/*.mjs | tee ci-results/dist-sha256.txt
+
+      - name: Run full test suite
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee ci-results/test.log
+          echo "test_exit=0" >> ci-results/exit-codes.txt
+
+      - name: Upload CI results artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-11b-ci-results
+          path: |
+            ci-results/
+            dist/mcp-server.mjs
