@@ -3511,4 +3511,53 @@ describe("apply_edits", () => {
       /Whitespace mismatch at L75000-L75001 \(\+4 more\): file uses tabs \(\\t\), target used spaces\./,
     );
   });
+
+  it("defaults bestEffort to true for >=3 files when omitted, while keeping <=2 files atomic and honoring explicit bestEffort: false", async () => {
+    const f1 = path.join(tmpDir, "be-default-1.txt");
+    const f2 = path.join(tmpDir, "be-default-2.txt");
+    const f3 = path.join(tmpDir, "be-default-3.txt");
+    await fs.writeFile(f1, "alpha\n", "utf8");
+    await fs.writeFile(f2, "beta\n", "utf8");
+    await fs.writeFile(f3, "gamma\n", "utf8");
+
+    // 1. <=2 files with omitted bestEffort remains strictly atomic
+    const twoFileRes = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [
+        { path: "be-default-1.txt", hunks: [{ target: "alpha", replacement: "ALPHA" }] },
+        { path: "be-default-2.txt", hunks: [{ target: "MISSING", replacement: "BETA" }] },
+      ],
+    });
+    assert.equal(twoFileRes.isError, true);
+    assert.equal(await fs.readFile(f1, "utf8"), "alpha\n");
+
+    // 2. >=3 files with explicit bestEffort: false remains strictly atomic
+    const explicitFalseRes = await runApplyEdits({
+      cwd: tmpDir,
+      bestEffort: false,
+      edits: [
+        { path: "be-default-1.txt", hunks: [{ target: "alpha", replacement: "ALPHA" }] },
+        { path: "be-default-2.txt", hunks: [{ target: "beta", replacement: "BETA" }] },
+        { path: "be-default-3.txt", hunks: [{ target: "MISSING", replacement: "GAMMA" }] },
+      ],
+    });
+    assert.equal(explicitFalseRes.isError, true);
+    assert.equal(await fs.readFile(f1, "utf8"), "alpha\n");
+    assert.equal(await fs.readFile(f2, "utf8"), "beta\n");
+
+    // 3. >=3 files with omitted bestEffort automatically commits valid files
+    const autoBeRes = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [
+        { path: "be-default-1.txt", hunks: [{ target: "alpha", replacement: "ALPHA" }] },
+        { path: "be-default-2.txt", hunks: [{ target: "beta", replacement: "BETA" }] },
+        { path: "be-default-3.txt", hunks: [{ target: "MISSING", replacement: "GAMMA" }] },
+      ],
+    });
+    assert.equal(autoBeRes.isError, true);
+    assert.match(autoBeRes.text, /Partial edit applied \(2\/3 file\(s\) written/);
+    assert.equal(await fs.readFile(f1, "utf8"), "ALPHA\n");
+    assert.equal(await fs.readFile(f2, "utf8"), "BETA\n");
+    assert.equal(await fs.readFile(f3, "utf8"), "gamma\n");
+  });
 });
