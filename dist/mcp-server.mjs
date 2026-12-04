@@ -1212,6 +1212,7 @@ async function walkFiles(rootDir, options = {}) {
   let filesTruncated = false;
   let timedOut = false;
   let dirsTruncated = false;
+  let permissionDeniedCount = 0;
   let visitedDirs = 0;
   const MAX_CONCURRENT_READDIRS = 16;
   const DEFAULT_BATCH_SIZE = 8;
@@ -1281,7 +1282,11 @@ async function walkFiles(rootDir, options = {}) {
     try {
       const entries = await fs.readdir(dir, { withFileTypes: true });
       return { status: "scanned", entries };
-    } catch {
+    } catch (err) {
+      const code = err?.code;
+      if (code === "EACCES" || code === "EPERM") {
+        return { status: "eacces" };
+      }
       return { status: "error" };
     } finally {
       activeReaddirs--;
@@ -1347,6 +1352,10 @@ async function walkFiles(rootDir, options = {}) {
     if (res.status === "stopped") {
       return false;
     }
+    if (res.status === "eacces") {
+      permissionDeniedCount++;
+      return true;
+    }
     if (res.status === "error") {
       return true;
     }
@@ -1403,7 +1412,8 @@ async function walkFiles(rootDir, options = {}) {
     files,
     truncated,
     ...timedOut ? { timedOut: true } : {},
-    ...dirsTruncated ? { dirsTruncated: true } : {}
+    ...dirsTruncated ? { dirsTruncated: true } : {},
+    ...permissionDeniedCount > 0 ? { permissionDeniedCount } : {}
   };
 }
 
@@ -5657,7 +5667,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
     }
   }
   const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
-  const args = ["--no-config", "--no-messages", "--max-filesize", "2M", "--crlf"];
+  const args = ["--no-config", "--max-filesize", "2M", "--crlf"];
   if (query.multiline) args.push("--multiline", "--multiline-dotall");
   if (typeGlobs) {
     for (const glob of typeGlobs) args.push("--type-add", `agyfilter:${glob}`);
@@ -5669,8 +5679,17 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
   if (query.caseSensitive === false) {
     args.push("--ignore-case");
   }
+  const globTargetsHidden = Boolean(
+    query.glob && !query.glob.startsWith("!") && patternTargetsHidden(query.glob)
+  );
+  if (globTargetsHidden) {
+    args.push("--hidden");
+  }
   if (query.glob) {
     args.push(`--glob=${query.glob}`);
+    if (!globTargetsHidden) {
+      args.push("--glob=!.*", "--glob=!**/.*/**");
+    }
   }
   const relNative = path5.relative(baseCwd, searchRoot);
   const relRoot = toPosixPath(relNative);
@@ -5694,6 +5713,14 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
     }
   }
   let rgTimedOut = false;
+  let rgPermissionDenied = false;
+  const isRgPermissionOnlyStderr = (stderrText) => {
+    const lines = String(stderrText || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length === 0) return false;
+    return lines.every(
+      (l) => /(?:permission denied|os error 13|eacces|eperm|access is denied)/i.test(l) && !/(?:regex parse error|error parsing glob|unrecognized|invalid)/i.test(l)
+    );
+  };
   const runRg = async (runArgs, opts) => {
     const remainingMs = getRemainingMs(budget.callDeadline);
     if (remainingMs <= 0) {
@@ -5719,8 +5746,12 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
     if (res.error) {
       throw new Error(`rg spawn error: ${res.error}`);
     }
-    if (res.exitCode === 2 && !(opts?.allowPartialError && !res.stderr.trim())) {
-      throw new Error(res.stderr.trim() || `rg failed for pattern: ${query.pattern}`);
+    if (res.exitCode === 2) {
+      if (opts?.allowPartialError && isRgPermissionOnlyStderr(res.stderr)) {
+        rgPermissionDenied = true;
+      } else {
+        throw new Error(res.stderr.trim() || `rg failed for pattern: ${query.pattern}`);
+      }
     }
     return res;
   };
@@ -5732,7 +5763,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
       "--",
       query.pattern,
       rgSearchTarget
-    ]);
+    ], { allowPartialError: !isFileTarget });
     const files2 = [];
     const out = res.stdout;
     let pos = 0;
@@ -5758,7 +5789,8 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
       files: files2.slice(0, maxResults),
       totalMatches: 0,
       truncated: files2.length > maxResults || cutShort(res),
-      ...rgTimedOut ? { budgetExceeded: true } : {}
+      ...rgTimedOut ? { budgetExceeded: true } : {},
+      ...rgPermissionDenied ? { permissionDenied: true } : {}
     };
   }
   const maxCountArgs = query.multiline ? [] : ["--max-count", String(perFileCap + 1)];
@@ -5782,7 +5814,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
       "--",
       query.pattern,
       rgSearchTarget
-    ]);
+    ], { allowPartialError: !isFileTarget });
     const counted = [];
     for (const record of counts.stdout.split("\n").slice(0, -1)) {
       const sep = record.lastIndexOf("\0");
@@ -5958,7 +5990,8 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
     files,
     totalMatches,
     truncated,
-    ...rgTimedOut ? { budgetExceeded: true } : {}
+    ...rgTimedOut ? { budgetExceeded: true } : {},
+    ...rgPermissionDenied ? { permissionDenied: true } : {}
   };
 }
 function* multilineMatches(content, regex) {
@@ -6052,6 +6085,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
   const perFileCap = stat.isFile() ? maxResults : Math.min(maxResults, 50);
   let targetFiles;
   let discoveryBudgetExceeded = false;
+  let permissionDeniedCount = 0;
   if (stat.isFile()) {
     const relPosix = toPosixPath(path5.relative(baseCwd, searchRoot)) || path5.basename(searchRoot);
     targetFiles = globMatchesFile(relPosix) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
@@ -6084,6 +6118,9 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
       discoveryBudgetExceeded = true;
+    }
+    if (walked.permissionDeniedCount) {
+      permissionDeniedCount += walked.permissionDeniedCount;
     }
     const rootRel = toPosixPath(path5.relative(baseCwd, searchRoot));
     const useFastPrefix = Boolean(
@@ -6218,7 +6255,11 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
             count,
             fileTruncated
           };
-        } catch {
+        } catch (err) {
+          const code = err?.code;
+          if (code === "EACCES" || code === "EPERM") {
+            permissionDeniedCount++;
+          }
           return null;
         }
       })
@@ -6254,7 +6295,8 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     files,
     totalMatches,
     truncated: truncated || anyFileTruncated || discoveryTruncated,
-    ...discoveryBudgetExceeded || scanTimedOut ? { budgetExceeded: true } : {}
+    ...discoveryBudgetExceeded || scanTimedOut ? { budgetExceeded: true } : {},
+    ...permissionDeniedCount > 0 ? { permissionDenied: true, permissionDeniedCount } : {}
   };
 }
 function buildGlobFallbackPlan(pattern) {
@@ -7073,7 +7115,9 @@ ${out}` };
     }
     if (query.type === "text" || query.type === "regex") {
       let res;
-      if (useRg) {
+      const engineOverride = (process.env.AGY_FAST_SEARCH_ENGINE || "auto").trim().toLowerCase();
+      const preferRg = useRg && (engineOverride === "rg" || !targetStat.isFile());
+      if (preferRg) {
         try {
           res = await runTextOrRegexWithRg(query, searchRoot, baseCwd, budget);
         } catch (err) {
@@ -7087,16 +7131,17 @@ ${out}` };
         res = await runTextOrRegexWithNode(query, searchRoot, baseCwd, budget);
       }
       const budgetNote = res.budgetExceeded ? "; scan budget reached \u2014 narrow 'path' or 'glob'" : "";
+      const permNote = res.permissionDenied ? "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]" : "";
       if (query.outputMode === "count" || query.outputMode === "files_with_matches") {
         const body = res.files.map(({ file, count }) => query.outputMode === "count" ? `${file}: ${count} ${query.multiline ? "matches" : "matching lines"}` : file).join("\n") || (res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : "(no matches)");
         const footer = res.truncated && res.files.length > 0 ? `
 ... [truncated; showing ${res.files.length} files${budgetNote}]` : "";
         return { header, text: `${header}
-${body}${footer}` };
+${body}${footer}${permNote}` };
       }
       const formattedBody = res.files.length === 0 && res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : formatFileMatches(res.files, res.totalMatches, res.truncated) + (res.budgetExceeded && res.files.length > 0 ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "");
       const text = `${header}
-${formattedBody}`;
+${formattedBody}${permNote}`;
       return {
         header,
         text,
@@ -7199,7 +7244,8 @@ async function runBatchSearch(input, options = {}) {
   const needsTextSearch = queries.some(
     (q) => q.type === "text" || q.type === "regex"
   );
-  const useRg = needsTextSearch && !options.forceNodeFallback && await isRipgrepAvailable();
+  const engineOverride = (process.env.AGY_FAST_SEARCH_ENGINE || "auto").trim().toLowerCase();
+  const useRg = engineOverride !== "node" && needsTextSearch && !options.forceNodeFallback && await isRipgrepAvailable();
   const callTimeoutMs = options.callTimeoutMs !== void 0 && Number.isFinite(options.callTimeoutMs) && options.callTimeoutMs > 0 ? Math.max(1, Math.trunc(options.callTimeoutMs)) : DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS;
   const walkTimeoutMs = options.walkTimeoutMs !== void 0 && Number.isFinite(options.walkTimeoutMs) && options.walkTimeoutMs > 0 ? Math.max(1, Math.trunc(options.walkTimeoutMs)) : DEFAULT_WALK_TIMEOUT_MS;
   const walkMaxDirs = options.walkMaxDirs !== void 0 && Number.isFinite(options.walkMaxDirs) && options.walkMaxDirs > 0 ? Math.max(1, Math.trunc(options.walkMaxDirs)) : DEFAULT_WALK_MAX_DIRS;
