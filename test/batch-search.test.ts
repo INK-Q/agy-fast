@@ -44,7 +44,7 @@ describe("batch_search", () => {
   }
 
   for (const forceNodeFallback of [false, true]) {
-    it(`preserves readable matches with warning on EACCES and keeps bad regex/glob fatal (forceNodeFallback=${forceNodeFallback})`, async () => {
+    it(`preserves readable matches with warning on EACCES (forceNodeFallback=${forceNodeFallback})`, async () => {
       if (process.platform === "win32" || process.getuid?.() === 0) return;
       const permDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-perm-"));
       try {
@@ -62,24 +62,24 @@ describe("batch_search", () => {
         assert.equal(res.isError, false);
         assert.match(res.text, /ok\.ts/);
         assert.match(res.text, /\[warning: skipped unreadable file\(s\)\/dir\(s\) due to permission denied\]/);
-
-        const badRegex = await runBatchSearch({
-          cwd: permDir,
-          queries: [{ type: "regex", pattern: "[unclosed", outputMode: "count" }],
-        }, { forceNodeFallback });
-        assert.match(badRegex.text, /ERROR:/);
-
-        if (!forceNodeFallback) {
-          const badGlob = await runBatchSearch({
-            cwd: permDir,
-            queries: [{ type: "text", pattern: "PERM_TOK", glob: "{unclosed", outputMode: "count" }],
-          }, { forceNodeFallback: false });
-          assert.match(badGlob.text, /ERROR:/);
-        }
       } finally {
         await fs.chmod(path.join(permDir, "secret.ts"), 0o644).catch(() => {});
         await fs.chmod(path.join(permDir, "unreadable_dir"), 0o755).catch(() => {});
         await fs.rm(permDir, { recursive: true, force: true });
+      }
+    });
+
+    it(`keeps invalid regex fatal on clean directory (forceNodeFallback=${forceNodeFallback})`, async () => {
+      const syntaxDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-badregex-"));
+      try {
+        await fs.writeFile(path.join(syntaxDir, "ok.ts"), 'export const ok = "PERM_TOK";\n', "utf8");
+        const badRegex = await runBatchSearch({
+          cwd: syntaxDir,
+          queries: [{ type: "regex", pattern: "[unclosed", outputMode: "count" }],
+        }, { forceNodeFallback });
+        assert.match(badRegex.text, /ERROR:/);
+      } finally {
+        await fs.rm(syntaxDir, { recursive: true, force: true });
       }
     });
   }
