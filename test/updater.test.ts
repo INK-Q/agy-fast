@@ -1079,6 +1079,44 @@ rl.on("line", (line) => {
     assert.equal(mcpCfgAfter.mcpServers.fast.tools, undefined);
     assert.equal(await readInstalledVersion(t3PluginDir), "0.3.0");
 
+    if (process.platform === "win32") {
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+      const t3McpCfgAfter = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(t3McpCfgAfter.mcpServers.fast.tools, undefined);
+
+      // Up-to-date `update` on Windows migrates a legacy NTFS junction to a real copied directory
+      // and seeds primary rules/*.local.md, then skips redundant re-copy once already synced.
+      const primaryRule = "---\ntrigger: always_on\n---\n# Updater Local Rule\n";
+      await fs.writeFile(path.join(pluginDir, "rules", "AGENTS.local.md"), primaryRule, "utf8");
+      await fs.rm(t3PluginDir, { recursive: true, force: true });
+      await fs.symlink(pluginDir, t3PluginDir, "junction");
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), true);
+
+      const migrateOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(migrateOut, /already up to date/);
+      assert.match(migrateOut, /Synced T3 Code ACP \(sync1234\) \(copied\)/);
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+      assert.equal(await readInstalledVersion(t3PluginDir), "0.3.0");
+      assert.equal(
+        await fs.readFile(path.join(t3PluginDir, "rules", "AGENTS.local.md"), "utf8"),
+        primaryRule,
+      );
+
+      const noopOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(noopOut, /already up to date/);
+      assert.doesNotMatch(noopOut, /Synced T3 Code ACP/);
+    }
+
     // 5. P2: doctor hides stale availableVersion/skippedVersion <= installedVersion, shows active skip + lastCheckAt + lastError, and surfaces main-channel commit
     await writeUpdateState(
       {
