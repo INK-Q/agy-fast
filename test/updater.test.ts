@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -1119,6 +1119,112 @@ rl.on("line", (line) => {
     );
     assert.equal(mcpCfgAfter.mcpServers.fast.tools, undefined);
     assert.equal(await readInstalledVersion(t3PluginDir), "0.3.0");
+
+    if (process.platform === "win32") {
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+      const t3McpCfgAfter = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(t3McpCfgAfter.mcpServers.fast.tools, undefined);
+
+      // Up-to-date `update` on Windows migrates a legacy NTFS junction to a real copied directory
+      // and seeds primary rules/*.local.md, then skips redundant re-copy once already synced.
+      const primaryRule = "---\ntrigger: always_on\n---\n# Updater Local Rule\n";
+      await fs.writeFile(path.join(pluginDir, "rules", "AGENTS.local.md"), primaryRule, "utf8");
+      await fs.rm(t3PluginDir, { recursive: true, force: true });
+      await fs.symlink(pluginDir, t3PluginDir, "junction");
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), true);
+
+      const migrateOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(migrateOut, /already up to date/);
+      assert.match(migrateOut, /Synced T3 Code ACP \(sync1234\) \(copied\)/);
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+      assert.equal(await readInstalledVersion(t3PluginDir), "0.3.0");
+      assert.equal(
+        await fs.readFile(path.join(t3PluginDir, "rules", "AGENTS.local.md"), "utf8"),
+        primaryRule,
+      );
+
+      const noopOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(noopOut, /already up to date/);
+      assert.doesNotMatch(noopOut, /Synced T3 Code ACP/);
+
+      // Up-to-date `update --profile readonly` still propagates the profile to Windows copied isolated profiles
+      const profileUpdOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update", "--profile", "readonly"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(profileUpdOut, /already up to date/);
+      assert.match(profileUpdOut, /Synced T3 Code ACP \(sync1234\) \(copied\)/);
+      const t3ProfileMcp = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.deepEqual(t3ProfileMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        "batch_search,quick_outline,read_slices",
+      ]);
+      assert.equal(t3ProfileMcp.mcpServers.fast.tools, undefined);
+
+      // Once mcp_config.json is in parity, plain up-to-date `update` is a no-op again
+      const noopAfterProfile = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(noopAfterProfile, /already up to date/);
+      assert.doesNotMatch(noopAfterProfile, /Synced T3 Code ACP/);
+
+      // Drifted isolated mcp_config.json triggers re-sync even when version matches
+      await fs.writeFile(
+        path.join(t3PluginDir, "mcp_config.json"),
+        JSON.stringify({ mcpServers: { fast: { command: "node", args: ["drifted"] } } }) + "\n",
+        "utf8",
+      );
+      const driftResyncOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(driftResyncOut, /Synced T3 Code ACP \(sync1234\) \(copied\)/);
+      const t3ResyncedMcp = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.deepEqual(t3ResyncedMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        "batch_search,quick_outline,read_slices",
+      ]);
+
+      // Incomplete primary runtime files must fail before removing a working Windows isolated copy
+      const primaryHookPath = path.join(pluginDir, "dist", "session-start.mjs");
+      const primaryHookBak = `${primaryHookPath}.bak`;
+      await fs.rename(primaryHookPath, primaryHookBak);
+      try {
+        const incompleteRes = spawnSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "update", "--profile", "minimal"],
+          { env, encoding: "utf8" },
+        );
+        assert.notEqual(incompleteRes.status, 0);
+        assert.match(incompleteRes.stderr, /Missing required file: dist\/session-start\.mjs/);
+        assert.equal(await readInstalledVersion(t3PluginDir), "0.3.0");
+      } finally {
+        await fs.rename(primaryHookBak, primaryHookPath);
+      }
+      // Restore saved toolProfile back to readonly so later checks stay clean
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "update", "--profile", "readonly"], {
+        env,
+        encoding: "utf8",
+      });
+    }
 
     // 5. P2: doctor hides stale availableVersion/skippedVersion <= installedVersion, shows active skip + lastCheckAt + lastError, and surfaces main-channel commit
     await writeUpdateState(
