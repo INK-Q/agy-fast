@@ -736,6 +736,7 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   ".idea",
   "vendor"
 ]);
+var strictUtf8Decoder2 = new TextDecoder("utf-8", { fatal: true });
 
 // src/utils/snapshot.ts
 var DEFAULT_SCAN_TIMEOUT_MS = 250;

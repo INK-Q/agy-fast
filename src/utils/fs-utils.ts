@@ -55,13 +55,16 @@ export function isLikelyBinary(buf: Buffer): boolean {
   return false;
 }
 
+export type TextFileEncoding = "utf-8" | "utf-16le" | "utf-16be" | "gb18030";
+
 export interface TextFileContent {
   content: string;
-  /** UTF-8 BOM-stripped text (same coordinate space as `content`) retaining original line endings. */
+  /** Decoded text (BOM-stripped for UTF-8/UTF-16; same coordinate space as `content`) retaining original line endings. */
   rawContent: string;
   eol: "\r\n" | "\n";
   mixedEol: boolean;
   hasBom: boolean;
+  encoding: TextFileEncoding;
   size: number;
   mode: number;
   rawBuffer: Buffer;
@@ -107,10 +110,76 @@ function decodeUtf16Payload(
   return text;
 }
 
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+let cachedStrictGb18030Decoder: TextDecoder | null | undefined;
+
+function getStrictGb18030Decoder(): TextDecoder | null {
+  if (cachedStrictGb18030Decoder !== undefined) {
+    return cachedStrictGb18030Decoder;
+  }
+  try {
+    cachedStrictGb18030Decoder = new TextDecoder("gb18030", { fatal: true });
+  } catch {
+    cachedStrictGb18030Decoder = null;
+  }
+  return cachedStrictGb18030Decoder;
+}
+
+/**
+ * Decodes a non-UTF-16 byte payload as strict UTF-8 first, falling back to strict
+ * GB18030 (superset of GBK/GB2312) for read-only callers so legacy Chinese text
+ * files do not turn into U+FFFD mojibake. Also handles mixed UTF-8 + GB18030
+ * files line-by-line when whole-file GB18030 fails.
+ */
+function decodeUtf8OrGb18030(payload: Buffer): {
+  text: string;
+  encoding: "utf-8" | "gb18030";
+} {
+  try {
+    return { text: strictUtf8Decoder.decode(payload), encoding: "utf-8" };
+  } catch {
+    const gbDecoder = getStrictGb18030Decoder();
+    if (!gbDecoder) {
+      return { text: payload.toString("utf8"), encoding: "utf-8" };
+    }
+    try {
+      return { text: gbDecoder.decode(payload), encoding: "gb18030" };
+    } catch {
+      if (payload.indexOf(0x0a) !== -1) {
+        const parts: string[] = [];
+        let hasGbLine = false;
+        let allValid = true;
+        let offset = 0;
+        while (offset < payload.length) {
+          const nl = payload.indexOf(0x0a, offset);
+          const end = nl === -1 ? payload.length : nl + 1;
+          const line = payload.subarray(offset, end);
+          offset = end;
+          try {
+            parts.push(strictUtf8Decoder.decode(line));
+          } catch {
+            try {
+              parts.push(gbDecoder.decode(line));
+              hasGbLine = true;
+            } catch {
+              allValid = false;
+              break;
+            }
+          }
+        }
+        if (allValid && hasGbLine) {
+          return { text: parts.join(""), encoding: "gb18030" };
+        }
+      }
+      return { text: payload.toString("utf8"), encoding: "utf-8" };
+    }
+  }
+}
+
 export async function readTextFile(
   filePath: string,
   maxBytes = 10 * 1024 * 1024,
-  options: { decodeUtf16?: boolean } = {},
+  options: { decodeUtf16?: boolean; decodeLegacy?: boolean } = {},
 ): Promise<TextFileContent> {
   const stat = await fs.stat(filePath);
   if (!stat.isFile()) {
@@ -132,10 +201,24 @@ export async function readTextFile(
     throw new Error(`Binary file cannot be read as text: ${filePath}`);
   }
   const hasBom = !utf16Bom && hasUtf8Bom(buf);
-  // Read-only callers may decode BOM-marked UTF-16 (e.g. Windows PowerShell 5.1 `>` output).
-  const rawContent = utf16Bom
-    ? decodeUtf16Payload(buf.subarray(2), utf16Bom, filePath)
-    : (hasBom ? buf.subarray(3) : buf).toString("utf8");
+  // Read-only callers may decode BOM-marked UTF-16 (e.g. Windows PowerShell 5.1 `>` output)
+  // and fall back from strict UTF-8 to GB18030 for legacy GBK/GB18030 text files.
+  let rawContent: string;
+  let encoding: TextFileEncoding;
+  if (utf16Bom) {
+    rawContent = decodeUtf16Payload(buf.subarray(2), utf16Bom, filePath);
+    encoding = utf16Bom === "UTF-16 LE" ? "utf-16le" : "utf-16be";
+  } else {
+    const payload = hasBom ? buf.subarray(3) : buf;
+    if (options.decodeLegacy && !hasBom) {
+      const decoded = decodeUtf8OrGb18030(payload);
+      rawContent = decoded.text;
+      encoding = decoded.encoding;
+    } else {
+      rawContent = payload.toString("utf8");
+      encoding = "utf-8";
+    }
+  }
   let crlfCount = 0;
   let lfOnlyCount = 0;
   for (let i = 0; i < rawContent.length; i++) {
@@ -152,6 +235,7 @@ export async function readTextFile(
     eol,
     mixedEol,
     hasBom,
+    encoding,
     size: stat.size,
     mode: stat.mode & 0o7777,
     rawBuffer: buf,

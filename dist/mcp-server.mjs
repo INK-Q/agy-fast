@@ -1123,6 +1123,60 @@ function decodeUtf16Payload(payload, bom, filePath) {
   }
   return text;
 }
+var strictUtf8Decoder2 = new TextDecoder("utf-8", { fatal: true });
+var cachedStrictGb18030Decoder;
+function getStrictGb18030Decoder() {
+  if (cachedStrictGb18030Decoder !== void 0) {
+    return cachedStrictGb18030Decoder;
+  }
+  try {
+    cachedStrictGb18030Decoder = new TextDecoder("gb18030", { fatal: true });
+  } catch {
+    cachedStrictGb18030Decoder = null;
+  }
+  return cachedStrictGb18030Decoder;
+}
+function decodeUtf8OrGb18030(payload) {
+  try {
+    return { text: strictUtf8Decoder2.decode(payload), encoding: "utf-8" };
+  } catch {
+    const gbDecoder = getStrictGb18030Decoder();
+    if (!gbDecoder) {
+      return { text: payload.toString("utf8"), encoding: "utf-8" };
+    }
+    try {
+      return { text: gbDecoder.decode(payload), encoding: "gb18030" };
+    } catch {
+      if (payload.indexOf(10) !== -1) {
+        const parts = [];
+        let hasGbLine = false;
+        let allValid = true;
+        let offset = 0;
+        while (offset < payload.length) {
+          const nl = payload.indexOf(10, offset);
+          const end = nl === -1 ? payload.length : nl + 1;
+          const line = payload.subarray(offset, end);
+          offset = end;
+          try {
+            parts.push(strictUtf8Decoder2.decode(line));
+          } catch {
+            try {
+              parts.push(gbDecoder.decode(line));
+              hasGbLine = true;
+            } catch {
+              allValid = false;
+              break;
+            }
+          }
+        }
+        if (allValid && hasGbLine) {
+          return { text: parts.join(""), encoding: "gb18030" };
+        }
+      }
+      return { text: payload.toString("utf8"), encoding: "utf-8" };
+    }
+  }
+}
 async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024, options = {}) {
   const stat = await fs.stat(filePath);
   if (!stat.isFile()) {
@@ -1144,7 +1198,22 @@ async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024, options = {})
     throw new Error(`Binary file cannot be read as text: ${filePath}`);
   }
   const hasBom = !utf16Bom && hasUtf8Bom(buf);
-  const rawContent = utf16Bom ? decodeUtf16Payload(buf.subarray(2), utf16Bom, filePath) : (hasBom ? buf.subarray(3) : buf).toString("utf8");
+  let rawContent;
+  let encoding;
+  if (utf16Bom) {
+    rawContent = decodeUtf16Payload(buf.subarray(2), utf16Bom, filePath);
+    encoding = utf16Bom === "UTF-16 LE" ? "utf-16le" : "utf-16be";
+  } else {
+    const payload = hasBom ? buf.subarray(3) : buf;
+    if (options.decodeLegacy && !hasBom) {
+      const decoded = decodeUtf8OrGb18030(payload);
+      rawContent = decoded.text;
+      encoding = decoded.encoding;
+    } else {
+      rawContent = payload.toString("utf8");
+      encoding = "utf-8";
+    }
+  }
   let crlfCount = 0;
   let lfOnlyCount = 0;
   for (let i = 0; i < rawContent.length; i++) {
@@ -1161,6 +1230,7 @@ async function readTextFile(filePath, maxBytes = 10 * 1024 * 1024, options = {})
     eol,
     mixedEol,
     hasBom,
+    encoding,
     size: stat.size,
     mode: stat.mode & 4095,
     rawBuffer: buf
@@ -14226,12 +14296,16 @@ async function runReadSlices(input) {
   async function loadLines(absPath) {
     const cached = fileCache.get(absPath);
     if (cached) return cached;
-    const data = await readTextFile(absPath, void 0, { decodeUtf16: true });
+    const data = await readTextFile(absPath, void 0, {
+      decodeUtf16: true,
+      decodeLegacy: true
+    });
     const lines = data.content.replace(/\r\n/g, "\n").split("\n");
-    const entry = { lines, size: data.size };
+    const entry = { lines, size: data.size, encoding: data.encoding };
     fileCache.set(absPath, entry);
     return entry;
   }
+  const encodingTag = (encoding) => encoding === "gb18030" ? ` [encoding: ${encoding}]` : "";
   const sectionEntries = [];
   if (outlines.length > 0) {
     const outlineResults = await Promise.all(
@@ -14239,9 +14313,9 @@ async function runReadSlices(input) {
         const absPath = resolvePath(rawPath, baseCwd);
         const relPath = toPosixPath(path7.relative(baseCwd, absPath)) || path7.basename(absPath);
         try {
-          const { lines } = await loadLines(absPath);
+          const { lines, encoding } = await loadLines(absPath);
           const symbols = extractSymbolsFromLines(absPath, lines);
-          const header = `## Outline: ${relPath} (${lines.length} lines)`;
+          const header = `## Outline: ${relPath} (${lines.length} lines)${encodingTag(encoding)}`;
           if (symbols.length === 0) {
             return {
               kind: "static",
@@ -14287,7 +14361,7 @@ ERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`
           };
         }
         try {
-          const { lines } = await loadLines(absPath);
+          const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
           const blocks = [];
           for (const range of req.ranges) {
@@ -14325,7 +14399,7 @@ ERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`
           }
           return {
             kind: "static",
-            fullText: `## Slice: ${relPath} (${totalLines} lines)
+            fullText: `## Slice: ${relPath} (${totalLines} lines)${encodingTag(encoding)}
 ${blocks.join("\n")}`
           };
         } catch (err) {
@@ -14385,7 +14459,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
         const absPath = resolvePath(req.path, baseCwd);
         const relPath = toPosixPath(path7.relative(baseCwd, absPath)) || path7.basename(absPath);
         try {
-          const { lines } = await loadLines(absPath);
+          const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
           const allSymbols = extractSymbolsFromLines(absPath, lines);
           const qualified = [];
@@ -14468,7 +14542,7 @@ Available symbols: ${sample || "(none)"}`
           }
           return {
             kind: "static",
-            fullText: `## Symbols: ${relPath} (${totalLines} lines)
+            fullText: `## Symbols: ${relPath} (${totalLines} lines)${encodingTag(encoding)}
 ${blocks.join("\n")}`
           };
         } catch (err) {

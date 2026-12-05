@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { runApplyEdits } from "../src/tools/apply-edits.js";
 import { extractSymbols, runQuickOutline, runReadSlices } from "../src/tools/read-slices.js";
 
 describe("read_slices", () => {
@@ -3253,6 +3254,60 @@ describe("read_slices", () => {
       assert.ok(Buffer.byteLength(capped.text, "utf8") <= 8800);
     } finally {
       await fs.rm(symDir, { recursive: true, force: true });
+    }
+  });
+
+  it("decodes GBK/GB18030 files cleanly in read_slices and quick_outline with encoding header while apply_edits still rejects non-UTF-8 writes", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-gb18030-"));
+    try {
+      // GBK bytes for:
+      // "# 量化引擎\n" -> 23 20 C1 BF BB AF D2 FD C7 E6 0A
+      // "def calc():\n"
+      // "    return \"中文测试\"\n" -> D6 D0 CE C4 B2 E2 CA D4
+      const gbkPy = Buffer.concat([
+        Buffer.from("# ", "ascii"),
+        Buffer.from([0xc1, 0xbf, 0xbb, 0xaf, 0xd2, 0xfd, 0xc7, 0xe6]), // 量化引擎
+        Buffer.from("\ndef calc():\n    return \"", "ascii"),
+        Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0xb2, 0xe2, 0xca, 0xd4]), // 中文测试
+        Buffer.from("\"\n", "ascii"),
+      ]);
+      const pyPath = path.join(dir, "engine.py");
+      await fs.writeFile(pyPath, gbkPy);
+
+      const res = await runReadSlices({
+        cwd: dir,
+        outlines: ["engine.py"],
+        lineRanges: ["engine.py:1-3"],
+        symbols: ["engine.py::calc"],
+      });
+      assert.equal(res.isError, false);
+      assert.equal(res.text.includes("\uFFFD"), false, res.text);
+      assert.match(res.text, /## Outline: engine\.py \(4 lines\) \[encoding: gb18030\]/);
+      assert.match(res.text, /## Slice: engine\.py \(4 lines\) \[encoding: gb18030\]/);
+      assert.match(res.text, /## Symbols: engine\.py \(4 lines\) \[encoding: gb18030\]/);
+      assert.match(res.text, /1: # 量化引擎/);
+      assert.match(res.text, /3:     return "中文测试"/);
+
+      const qo = await runQuickOutline({ cwd: dir, paths: ["engine.py"] });
+      assert.equal(qo.isError, false);
+      assert.match(qo.text, /## Outline: engine\.py \(4 lines\) \[encoding: gb18030\]/);
+      assert.match(qo.text, /\[function\] calc/);
+
+      // Write safety guardrail: apply_edits must still refuse hunk edits on GBK/GB18030 files
+      const editRes = await runApplyEdits({
+        cwd: dir,
+        edits: [
+          {
+            path: "engine.py",
+            hunks: [{ target: "def calc():", replacement: "def calc2():" }],
+          },
+        ],
+      });
+      assert.equal(editRes.isError, true);
+      assert.match(editRes.text, /not valid UTF-8/i);
+      assert.deepEqual(await fs.readFile(pyPath), gbkPy);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
     }
   });
 });

@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { walkFiles, type WalkDirEntry } from "../src/utils/fs-utils.js";
+import { readTextFile, walkFiles, type WalkDirEntry } from "../src/utils/fs-utils.js";
 
 type ReaddirFn = (...args: unknown[]) => Promise<unknown>;
 
@@ -713,6 +713,60 @@ describe("walkFiles budget & concurrency invariants", () => {
       } finally {
         (fs as unknown as { readdir: ReaddirFn }).readdir = origReaddir;
       }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("readTextFile GB18030 read-only fallback", () => {
+  it("decodes GBK/GB18030 and mixed UTF-8+GB18030 files when decodeLegacy is true, keeps UTF-8 default for writes, and ignores CP1252", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fsutils-gb18030-"));
+    try {
+      // Pure GBK: "中文测试\r\n模\r\n" (includes 0xC4 0xA3 = "模", which is accidentally valid 2-byte UTF-8)
+      const gbkBytes = Buffer.from([
+        0xd6, 0xd0, 0xce, 0xc4, 0xb2, 0xe2, 0xca, 0xd4, 0x0d, 0x0a,
+        0xc4, 0xa3, 0x0d, 0x0a,
+      ]);
+      const gbkPath = path.join(root, "legacy-gbk.md");
+      await fs.writeFile(gbkPath, gbkBytes);
+
+      const legacyRead = await readTextFile(gbkPath, undefined, { decodeLegacy: true });
+      assert.equal(legacyRead.encoding, "gb18030");
+      assert.equal(legacyRead.content, "中文测试\r\n模\r\n");
+      assert.equal(legacyRead.eol, "\r\n");
+      assert.equal(legacyRead.content.includes("\uFFFD"), false);
+      assert.deepEqual(legacyRead.rawBuffer, gbkBytes);
+
+      // Default (write path) keeps utf-8 without legacy fallback
+      const defaultRead = await readTextFile(gbkPath);
+      assert.equal(defaultRead.encoding, "utf-8");
+      assert.equal(defaultRead.content.includes("\uFFFD"), true);
+
+      // Valid UTF-8 stays utf-8 even with decodeLegacy: true
+      const utf8Path = path.join(root, "clean-utf8.md");
+      await fs.writeFile(utf8Path, "# 中文标题\n正文内容\n", "utf8");
+      const utf8Read = await readTextFile(utf8Path, undefined, { decodeLegacy: true });
+      assert.equal(utf8Read.encoding, "utf-8");
+      assert.equal(utf8Read.content, "# 中文标题\n正文内容\n");
+
+      // Mixed file: line 1 is odd-length 3-byte UTF-8 ("# 标\n") + line 2 is GBK ("中文\n")
+      const mixedBytes = Buffer.concat([
+        Buffer.from("# 标\n", "utf8"),
+        Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0x0a]),
+      ]);
+      const mixedPath = path.join(root, "mixed.md");
+      await fs.writeFile(mixedPath, mixedBytes);
+      const mixedRead = await readTextFile(mixedPath, undefined, { decodeLegacy: true });
+      assert.equal(mixedRead.encoding, "gb18030");
+      assert.equal(mixedRead.content, "# 标\n中文\n");
+      assert.equal(mixedRead.content.includes("\uFFFD"), false);
+
+      // CP1252 ("café\n" -> 0xE9 0x0A) is invalid GB18030 and must NOT be mislabeled as gb18030
+      const cp1252Path = path.join(root, "cp1252.txt");
+      await fs.writeFile(cp1252Path, Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]));
+      const cp1252Read = await readTextFile(cp1252Path, undefined, { decodeLegacy: true });
+      assert.equal(cp1252Read.encoding, "utf-8");
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
