@@ -4886,7 +4886,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       diffText
     });
   }
-  const bestEffort = Boolean(input.bestEffort);
+  const bestEffort = input.bestEffort !== void 0 ? Boolean(input.bestEffort) : rawEdits.length >= 3;
   if (errors.length > 0 && (!bestEffort || plans.length === 0)) {
     const heading = bestEffort ? "Edit aborted (0 files modified):" : "Atomic edit aborted (0 files modified):";
     const prefix = `${heading}
@@ -13369,7 +13369,7 @@ function buildApplyEditsToolDefinition(compat) {
       required: ["path"]
     }
   };
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact target. Omit line bounds for a unique target (1-based). bestEffort (auto >=3 files) writes valid files. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list.`;
   return {
     name: "apply_edits",
     description: preferStringEdits ? baseDesc : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,

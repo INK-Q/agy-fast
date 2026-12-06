@@ -2707,7 +2707,8 @@ export async function runApplyEdits(
     });
   }
 
-  const bestEffort = Boolean(input.bestEffort);
+  const bestEffort =
+    input.bestEffort !== undefined ? Boolean(input.bestEffort) : rawEdits.length >= 3;
 
   if (errors.length > 0 && (!bestEffort || plans.length === 0)) {
     const heading = bestEffort
