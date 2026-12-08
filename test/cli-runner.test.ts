@@ -841,6 +841,23 @@ describe("agy-fast --cli direct runner", () => {
     assert.equal(noMatchSearch.code, 0, noMatchSearch.stderr);
   });
 
+  it("exits non-zero when every symbol lookup fails, and zero when only some fail", async () => {
+    const allErrSymbols = await runCliSubprocess(
+      ["slice", "--symbol", "no-such-file.ts::add"],
+      { cwd: tmpDir },
+    );
+    assert.equal(allErrSymbols.code, 1);
+    assert.match(allErrSymbols.stdout, /## Symbols: no-such-file\.ts\nERROR:/);
+
+    const partialErrSymbols = await runCliSubprocess(
+      ["slice", "--symbol", "src/math.ts::add", "--symbol", "no-such-file.ts::add"],
+      { cwd: tmpDir },
+    );
+    assert.equal(partialErrSymbols.code, 0, partialErrSymbols.stderr);
+    assert.match(partialErrSymbols.stdout, /--- \[function\] add L1-L3/);
+    assert.match(partialErrSymbols.stdout, /## Symbols: no-such-file\.ts\nERROR:/);
+  });
+
   it("exits non-zero on real [git] validation/exec errors while preserving commit-subject false-positive guard", async () => {
     const gitPushRes = await runCliSubprocess(["search", "--git", "push"], { cwd: tmpDir });
     assert.equal(gitPushRes.code, 1);

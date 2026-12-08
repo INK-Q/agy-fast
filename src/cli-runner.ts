@@ -1337,7 +1337,7 @@ const SLICE_VALID_BLOCK_RE =
   /\n--- L\d+-L\d+ \((?:of \d+|out of bounds; file has \d+ lines)\) ---/;
 
 function isOutlineOrSliceErrorSection(sec: string): boolean {
-  if (/^## (?:Outline|Skeleton): [^\n]*\nERROR: /.test(sec)) {
+  if (/^## (?:Outline|Skeleton|Symbols): [^\n]*\nERROR: /.test(sec)) {
     return true;
   }
   return /^## Slice: [^\n]*\nERROR: /.test(sec) && !SLICE_VALID_BLOCK_RE.test(sec);
