@@ -267,7 +267,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | Run ≥2 independent build, lint, test, or diagnostic commands | **`run_checks`** | Concurrent execution with head-tail folded error-focused output |
 
 > [!NOTE]
-> **Antigravity eager loading:** Antigravity is the first-class plugin target — `agy-fast` ships its `hooks.json` hooks, `rules/AGENTS.md` rules, installer, and zero-latency auto-updater for it. Under eager loading, the host injects a required `toolSummary` argument into every `mcp_agy-fast_fast_*` call (see [`rules/AGENTS.md` Rule 1](rules/AGENTS.md)); this injection is an Antigravity eager-loading behavior — it does not apply to lazy `call_mcp_tool` calls or standalone MCP hosts. Include it (a short summary of what the call does) or the first call fails with `missing property 'toolSummary'`.
+> **Antigravity eager loading:** Antigravity is the first-class plugin target — `agy-fast` ships its `hooks.json` hooks, `rules/AGENTS.md` rules, installer, and zero-latency auto-updater for it. Under eager loading, the host injects a required `toolSummary` argument into every `mcp_agy-fast_fast_*` call (see [`rules/AGENTS.md` Rule 1](rules/AGENTS.md)); this injection is an Antigravity eager-loading behavior — it does not apply to lazy `call_mcp_tool` calls or standalone MCP hosts. Include it (a short summary of what the call does) or the first call fails with `missing property 'toolSummary'`. *(On Antigravity ACP / T3 Code `1.5.25+`, eager declarations in `mcp_config.json` can cause `"tool ... is not enabled for server agy-fast_fast"`; switch to `lazy` with `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tool-loading lazy` while Desktop 2.0 / IDE continue using `eager`.)*
 >
 > **Standard MCP hosts (Codex, Claude Code, etc.):** mount the same server via `npx -y agy-fast mcp` (or `node <plugin-dir>/scripts/install.mjs mcp`) and print host-agnostic routing rules with `npx -y agy-fast mcp-config --rules` (or see the standalone MCP section of Quick Start) — no manual wiring of `dist/mcp-server.mjs` — optionally passing `--tools` (tool subset) and/or `--schema-compat=minimal` (strict JSON Schema subset hosts; runtime validation stays unchanged).
 
@@ -418,7 +418,7 @@ Override Rule 3: Always allow direct image reads in the main session for UI/desi
 ```
 
 ### Which Antigravity editions and operating systems are supported?
-`agy-fast` supports **Antigravity CLI (`agy`)**, **Antigravity Desktop 2.0**, and **Antigravity IDE** across **macOS, Linux, and Windows**. It requires **Node.js >= 20** with zero runtime dependencies (optional `ripgrep`/`rg` with automatic pure-Node.js fallback).
+`agy-fast` supports **Antigravity CLI (`agy`)**, **Antigravity ACP** *(T3 Code; switch to `--tool-loading lazy` on `1.5.25+` if eager tools report `not enabled`)*, **Antigravity Desktop 2.0**, and **Antigravity IDE** across **macOS, Linux, and Windows**. It requires **Node.js >= 20** with zero runtime dependencies (optional `ripgrep`/`rg` with automatic pure-Node.js fallback).
 
 ### Does `agy-fast` send any code or transcript data to external servers?
 No. All MCP tools, the `SessionStart` snapshot hook, and the transcript benchmark CLI operate 100% locally. The only optional network request is the notify-only background update checker checking public GitHub release tags once every 4 hours (never modifying local files unless you run `update` or opt in via `config --auto-update auto`), which can be disabled completely via `config --auto-update off` or `AGY_FAST_AUTO_UPDATE=off`.

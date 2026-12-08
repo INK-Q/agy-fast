@@ -1066,7 +1066,7 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --repo <url|default>          Override git repository URL ('default'/'none'/'clear'/'reset' resets in config; one-shot on update)
   --edits-format auto|array|string
                                 Configure apply_edits.edits schema preference (default auto)
-  --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager)
+  --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager; use lazy on Antigravity ACP 1.5.25+)
   --profile full|readonly|minimal
                                 Configure enabled MCP tool preset (default full)
   --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
@@ -1130,6 +1130,25 @@ function hasCommand(bin, args = ["--version"]) {
     timeout: 3000,
   });
   return !res.error && res.status === 0;
+}
+
+function extractSemverFromLabel(raw) {
+  const m = /(?:^|[^0-9.])v?(\d+\.\d+\.\d+)(?:$|[^0-9.])/.exec(String(raw || "").trim());
+  return m ? m[1] : null;
+}
+
+function probeAgyCli() {
+  const res = spawnCliSync("agy", ["--version"], {
+    encoding: "utf8",
+    timeout: 3000,
+  });
+  if (res.error || res.status !== 0) {
+    return { available: false, version: null };
+  }
+  const combined = [res.stdout, res.stderr]
+    .filter((s) => typeof s === "string" && s.trim())
+    .join("\n");
+  return { available: true, version: extractSemverFromLabel(combined) };
 }
 
 async function pathExists(p) {
@@ -3151,6 +3170,7 @@ async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
   for (const surface of [
     { label: "Desktop", dir: path.join(geminiRoot, "antigravity", "mcp") },
     { label: "CLI", dir: path.join(geminiRoot, "antigravity-cli", "mcp") },
+    { label: "ACP", dir: path.join(geminiRoot, "antigravity-acp", "mcp") },
   ]) {
     if (Date.now() >= deadlineMs) break;
     try {
@@ -3444,7 +3464,8 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       ? await findBundledRipgrep()
       : null;
   const hasRg = Boolean(explicitRg) || hasPathRg || Boolean(bundledRg);
-  const hasAgy = hasCommand("agy", ["--version"]);
+  const agyProbe = !hasEmptyPathIsolation ? probeAgyCli() : { available: false, version: null };
+  const hasAgy = agyProbe.available;
   const dstLstat = await lstatSafe(targetDir);
 
   const report = {
@@ -3452,6 +3473,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     nodeVersion: nodeVer,
     ripgrep: hasRg,
     agyCli: hasAgy,
+    agyCliVersion: agyProbe.version,
     targetDir,
     installed: Boolean(dstLstat),
     brokenSymlink: false,
@@ -3644,6 +3666,34 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       )
     : [];
 
+  const geminiRootDir = process.env.GEMINI_HOME?.trim()
+    ? path.resolve(expandHomePath(process.env.GEMINI_HOME.trim()))
+    : path.join(getHomeDir(), ".gemini");
+  const hasAcpSurface =
+    isolatedProfiles.some(
+      (iso) => /acp/i.test(iso.label) || /antigravity-acp/i.test(iso.pluginDir),
+    ) ||
+    /antigravity-acp$/i.test(
+      (process.env.ANTIGRAVITY_APP_DATA_DIR || "").trim().replace(/[\\/]+$/, ""),
+    ) ||
+    /\bacp\b|antigravity[-_\s]?acp/i.test(hostEnvLabel) ||
+    Boolean(
+      doctorOpts.checkIsolated &&
+        (await isDirSafe(path.join(geminiRootDir, "antigravity-acp"))),
+    );
+  const rawLsVersion = process.env.ANTIGRAVITY_LS_VERSION?.trim() || "";
+  const detectedCliSemver = validHostOverride
+    ? /^(?:cli|acp)/i.test(validHostOverride)
+      ? extractSemverFromLabel(validHostOverride)
+      : null
+    : rawLsVersion && /^(?:antigravity[-_\s]?)?(?:cli|acp)/i.test(rawLsVersion)
+      ? extractSemverFromLabel(rawLsVersion)
+      : agyProbe.version;
+  const acpEagerRisk =
+    totalEagerCount > 0 &&
+    hasAcpSurface &&
+    (detectedCliSemver === null || compareSemverSimple(detectedCliSemver, "1.5.25") >= 0);
+
   const availCmp = updaterState.availableVersion
     ? compareSemverSimple(updaterState.availableVersion, installedVersion)
     : null;
@@ -3674,6 +3724,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     eagerCount: eagerToolCount,
     expectedCount: mcpConfigTools.length,
     mismatch: toolLoadingMismatch,
+    acpEagerRisk,
     profile: effectiveToolProfile,
     installedProfile,
     profileMismatch,
@@ -3836,6 +3887,21 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
         );
       }
     }
+    if (acpEagerRisk && !toolLoadingMismatch) {
+      if (installKind === "symlink" || installKind === "git-clone") {
+        console.log(
+          '      Warning: Antigravity ACP (1.5.25+) may fail to load eager MCP tools ("tool ... is not enabled for server agy-fast_fast"); remove the "tools": { ... "eager": true } block in mcp_config.json manually if affected.',
+        );
+      } else if (detectedCliSemver !== null) {
+        console.log(
+          `      Warning: Antigravity ACP (1.5.25+) may fail to load eager MCP tools ("tool ... is not enabled for server agy-fast_fast"); if affected, run 'node "${installerScriptPath}" config --tool-loading lazy${targetFlag}'.`,
+        );
+      } else {
+        console.log(
+          `      Note: Antigravity ACP detected with eager mode; if tools fail to load on agy 1.5.25+, run 'node "${installerScriptPath}" config --tool-loading lazy${targetFlag}'.`,
+        );
+      }
+    }
     if (profileMismatch) {
       const installedDesc = `${installedProfile}: ${mcpConfigTools.length} tool${mcpConfigTools.length === 1 ? "" : "s"}`;
       if (envOverrides.toolProfile) {
@@ -3861,6 +3927,12 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     console.log(
       `  - Host compat : editsFormat=${effectiveEditsFormat} (active edits schema: ${mcpCheck.applyEditsSchemaType}; host=${hostEnvLabel})${envOverrides.editsFormat ? ` [env: ${envOverrides.editsFormat}]` : ""}`,
     );
+    const lsSemver = rawLsVersion ? extractSemverFromLabel(rawLsVersion) : null;
+    if (!validHostOverride && lsSemver && agyProbe.version && lsSemver !== agyProbe.version) {
+      console.log(
+        `      Note: host=${hostEnvLabel} comes from ANTIGRAVITY_LS_VERSION, while 'agy --version' reports v${agyProbe.version}.`,
+      );
+    }
     console.log(
       `  - SessionStart: ${
         report.hookError

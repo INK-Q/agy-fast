@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { promises as fs } from "node:fs";
+import { existsSync as fsSyncExists, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -3586,6 +3586,144 @@ describe("installer", () => {
       );
     } finally {
       await fs.rm(sbHome, { recursive: true, force: true });
+    }
+  });
+
+  it("doctor surfaces Antigravity ACP 1.5.25+ eager warning, captures agyCliVersion, and notes LS version drift (#185)", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-acp-warn-"));
+    try {
+      const home = path.join(tmp, "home");
+      const binDir = path.join(tmp, "bin");
+      await fs.mkdir(home, { recursive: true });
+      await fs.mkdir(binDir, { recursive: true });
+
+      const t3Root = path.join(home, ".t3", "userdata", "providers", "antigravity", "abc12345");
+      await fs.mkdir(path.join(t3Root, "config"), { recursive: true });
+      await fs.mkdir(path.join(t3Root, "antigravity-acp"), { recursive: true });
+
+      if (process.platform === "win32") {
+        await fs.writeFile(
+          path.join(binDir, "agy.cmd"),
+          '@echo off\r\nif "%~1"=="--version" (\r\n  echo agy 1.5.26\r\n  exit /b 0\r\n)\r\nexit /b 0\r\n',
+          "utf8",
+        );
+      } else {
+        const agySh = path.join(binDir, "agy");
+        await fs.writeFile(
+          agySh,
+          '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then\n  echo "agy 1.5.26"\n  exit 0\nfi\nexit 0\n',
+          "utf8",
+        );
+        await fs.chmod(agySh, 0o755);
+      }
+
+      const buildEnv = (extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv => {
+        const e = makeIsolatedEnv(home, extra);
+        let origPath = "";
+        for (const k of Object.keys(e)) {
+          if (k.toLowerCase() === "path") {
+            origPath = origPath || e[k] || "";
+            delete e[k];
+          }
+        }
+        const nodeDir = path.dirname(process.execPath);
+        const filteredOrig = origPath
+          .split(path.delimiter)
+          .filter(Boolean)
+          .filter((dir) => {
+            try {
+              const names = process.platform === "win32" ? ["agy.exe", "agy.cmd", "agy.bat"] : ["agy"];
+              return !names.some((n) => fsSyncExists(path.join(dir, n)));
+            } catch {
+              return true;
+            }
+          });
+        e.PATH = [binDir, nodeDir, ...filteredOrig].join(path.delimiter);
+        return e;
+      };
+
+      const baseEnv = buildEnv();
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
+        env: baseEnv,
+        encoding: "utf8",
+      });
+
+      // 1. ACP surface + eager + cli-1.5.25 (while agy --version reports 1.5.26): non-fatal ok=true, warns clearly
+      const lsEnv = buildEnv({ ANTIGRAVITY_LS_VERSION: "cli-1.5.25" });
+      const json1525 = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+          env: lsEnv,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(json1525.ok, true);
+      assert.equal(json1525.agyCliVersion, "1.5.26");
+      assert.equal(json1525.toolLoading.acpEagerRisk, true);
+
+      const text1525 = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor"], {
+        env: lsEnv,
+        encoding: "utf8",
+      });
+      assert.match(text1525, /Warning: Antigravity ACP \(1\.5\.25\+\) may fail to load eager MCP tools/);
+      assert.match(text1525, /config --tool-loading lazy/);
+      assert.match(text1525, /Host compat : editsFormat=.*host=cli-1\.5\.25\)/);
+      assert.match(text1525, /Note: host=cli-1\.5\.25 comes from ANTIGRAVITY_LS_VERSION, while 'agy --version' reports v1\.5\.26\./);
+
+      // 2. Switching to lazy clears acpEagerRisk and removes the warning
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--tool-loading", "lazy", "--quiet"], {
+        env: baseEnv,
+        encoding: "utf8",
+      });
+      const jsonLazy = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+          env: lsEnv,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(jsonLazy.ok, true);
+      assert.equal(jsonLazy.toolLoading.acpEagerRisk, false);
+
+      // 3. Switch back to eager: pre-1.5.25 CLI and non-ACP surfaces do not report acpEagerRisk
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--tool-loading", "eager", "--quiet"], {
+        env: baseEnv,
+        encoding: "utf8",
+      });
+      const json1524 = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+          env: buildEnv({ ANTIGRAVITY_LS_VERSION: "cli-1.5.24" }),
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(json1524.toolLoading.acpEagerRisk, false);
+
+      const jsonNonAcp = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+          env: lsEnv,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(jsonNonAcp.toolLoading.acpEagerRisk, false);
+
+      // 4. Symlink install on ACP omits 'config --tool-loading' command suggestion
+      const symTarget = path.join(tmp, "sym-plugin");
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--link", "--target", symTarget, "--no-enable", "--no-acp"],
+        { env: baseEnv, encoding: "utf8" },
+      );
+      const symText = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--target", symTarget],
+        {
+          env: buildEnv({ ANTIGRAVITY_LS_VERSION: "antigravity-acp-1.5.26" }),
+          encoding: "utf8",
+        },
+      );
+      assert.match(symText, /Warning: Antigravity ACP \(1\.5\.25\+\) may fail to load eager MCP tools/);
+      assert.match(symText, /manually/);
+      assert.doesNotMatch(symText, /config --tool-loading/);
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
     }
   });
 });
