@@ -3852,4 +3852,51 @@ describe("batch_search", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("supports queries[].cwd as path alias and clamps contextLines above 20 cleanly (#184)", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-bs-ergo-"));
+    try {
+      await fs.mkdir(path.join(dir, "sub-a"), { recursive: true });
+      await fs.mkdir(path.join(dir, "sub-b"), { recursive: true });
+      await fs.writeFile(path.join(dir, "sub-a", "a.ts"), "export const ALPHA_KEY = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, "sub-b", "leak.ts"), "export const ALPHA_KEY = 999;\n", "utf8");
+      const lines = Array.from({ length: 55 }, (_, idx) => `const row_${idx + 1} = ${idx + 1};`);
+      lines[27] = "export const BETA_KEY = 2;";
+      await fs.writeFile(path.join(dir, "sub-b", "b.ts"), `${lines.join("\n")}\n`, "utf8");
+
+      // 1. queries[].cwd works relative and absolute, path takes precedence over cwd,
+      //    and contextLines > MAX_CONTEXT_LINES (20) soft-clamps to 20
+      const aliasRes = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "text", pattern: "ALPHA_KEY", cwd: "sub-a" } as never,
+          { type: "text", pattern: "BETA_KEY", path: "sub-b", cwd: "sub-a" } as never,
+          { type: "text", pattern: "BETA_KEY", cwd: path.join(dir, "sub-b"), contextLines: 50 } as never,
+        ],
+      });
+      assert.equal(aliasRes.isError, false);
+      const sections = aliasRes.text.split("\n\n");
+      assert.equal(sections.length, 3);
+      assert.match(sections[0]!, /in sub-a\).*a\.ts/s);
+      assert.doesNotMatch(sections[0]!, /leak\.ts/);
+      assert.match(sections[1]!, /in sub-b\).*b\.ts/s);
+      assert.match(sections[2]!, /row_8\b/);
+      assert.doesNotMatch(sections[2]!, /\brow_1\b/);
+      assert.doesNotMatch(sections[2]!, /\brow_55\b/);
+
+      // 2. Non-string path / cwd fails cleanly inside the query section instead of crashing
+      const badTypeRes = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "text", pattern: "ALPHA_KEY", cwd: 123 } as never,
+          { type: "text", pattern: "BETA_KEY", path: { dir: "sub-b" } } as never,
+        ],
+      });
+      assert.equal(badTypeRes.isError, false);
+      assert.match(badTypeRes.text, /ERROR:.*Query 'cwd' must be a string path/);
+      assert.match(badTypeRes.text, /ERROR:.*Query 'path' must be a string path/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

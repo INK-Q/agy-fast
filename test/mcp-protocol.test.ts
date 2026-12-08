@@ -398,8 +398,8 @@ describe("MCP Stdio Server end-to-end", () => {
       ).properties?.queries?.items?.properties;
       assert.deepEqual(
         batchQueryProps?.contextLines,
-        { type: "integer", minimum: 0, maximum: 20 },
-        `batch_search (${mode} mode) must expose contextLines maximum 20 within <= 1280B budget`,
+        { type: "integer", minimum: 0 },
+        `batch_search (${mode} mode) must omit contextLines maximum while staying within <= 1280B budget`,
       );
       const applyTool = tools.find((t) => t.name === "apply_edits")!;
       assert.match(applyTool.description, /One edits entry per file/);
@@ -2807,6 +2807,60 @@ describe("MCP Stdio Server end-to-end", () => {
       assert.ok(bytes <= MAX_TOOL_SCHEMA_BYTES, `run_checks (${compat}) is ${bytes}B > ${MAX_TOOL_SCHEMA_BYTES}B`);
       assert.match(rc.description, /for 1 command or stdout inspection, use run_command/);
       assert.match(rc.description, /use 'full' ONLY to inspect passing \(exit-0\) warnings/);
+      assert.match(rc.description, /tests, builds, lints, or pass\/fail checks/);
+      assert.match(rc.description, /parallel run_command/);
+
+      const bs = tools.find((tool) => tool.name === "batch_search")!;
+      const bsBytes = Buffer.byteLength(JSON.stringify(bs), "utf8");
+      assert.ok(bsBytes <= MAX_TOOL_SCHEMA_BYTES, `batch_search (${compat}) is ${bsBytes}B > ${MAX_TOOL_SCHEMA_BYTES}B`);
+      assert.match(bs.description, /outputMode \(not type\): content\|files_with_matches\|count/);
+      const itemProps = (bs as unknown as {
+        inputSchema: {
+          properties: {
+            queries: {
+              items: {
+                properties: {
+                  cwd?: { type: string };
+                  contextLines?: { type: string; minimum?: number; maximum?: number };
+                };
+              };
+            };
+          };
+        };
+      }).inputSchema.properties.queries.items.properties;
+      assert.deepEqual(itemProps.cwd, { type: "string" });
+      assert.equal(itemProps.contextLines?.type, "integer");
+      assert.equal(itemProps.contextLines?.maximum, undefined);
     }
+
+    // Also verifies batch_search E2E with queries[].cwd when top-level cwd is omitted (roots/list omitted)
+    // and contextLines > 20 soft clamping
+    const e2eRes = await sendMessagesToServer(
+      [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "hub", version: "2.34.0" } },
+        }) + "\n",
+        JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n",
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "batch_search",
+            arguments: {
+              queries: [{ type: "text", pattern: "hello", cwd: tmpDir, contextLines: 30 }],
+            },
+          },
+        }) + "\n",
+      ],
+    );
+    assert.equal(e2eRes.code, 0, e2eRes.stderr);
+    const e2eLines = e2eRes.stdout.trim().split("\n").map((l) => JSON.parse(l) as { id?: number; result?: { isError?: boolean; content?: Array<{ text?: string }> } });
+    const call2 = e2eLines.find((l) => l.id === 2);
+    assert.equal(call2?.result?.isError, false);
+    assert.match(call2?.result?.content?.[0]?.text ?? "", /demo\.ts/);
   });
 });
