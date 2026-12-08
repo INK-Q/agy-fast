@@ -3,7 +3,7 @@
 
 // src/session-start.ts
 import { promises as fs5 } from "node:fs";
-import path6 from "node:path";
+import path7 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/utils/output-filter.ts
@@ -2198,8 +2198,65 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
 import crypto from "node:crypto";
 import { spawn as spawn2 } from "node:child_process";
 import { promises as fs4, realpathSync } from "node:fs";
+import os6 from "node:os";
+import path6 from "node:path";
+
+// src/utils/node-path.ts
 import os5 from "node:os";
 import path5 from "node:path";
+var CONTROL_CHAR_RE = /[\0\r\n]/;
+function getEnvValue(env, key, platform) {
+  if (env[key] !== void 0) return env[key];
+  if (platform !== "win32") return void 0;
+  const upper = key.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper && v !== void 0) {
+      return v;
+    }
+  }
+  return void 0;
+}
+function getNodeHomeDir(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const userProfile = getEnvValue(env, "USERPROFILE", platform)?.trim();
+    if (userProfile) return userProfile;
+    const hd = getEnvValue(env, "HOMEDRIVE", platform);
+    const hp = getEnvValue(env, "HOMEPATH", platform);
+    const driveHome = hd && hp ? `${hd}${hp}`.trim() : "";
+    if (driveHome) return driveHome;
+    const home = getEnvValue(env, "HOME", platform)?.trim();
+    if (home) return home;
+    return os5.homedir();
+  }
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os5.homedir();
+}
+function expandHomePrefix(rawPath, env = process.env, platform = process.platform) {
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return "";
+  const home = getNodeHomeDir(env, platform);
+  if (trimmed === "~") return home;
+  if (trimmed.startsWith("~/") || platform === "win32" && trimmed.startsWith("~\\")) {
+    return path5.join(home, trimmed.slice(2));
+  }
+  return trimmed;
+}
+function parseNodePathPreference(raw, env = process.env, platform = process.platform) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("-") || CONTROL_CHAR_RE.test(trimmed)) {
+    return "";
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "auto") return "auto";
+  if (lower === "node" || lower === "bare") return "node";
+  const expanded = expandHomePrefix(trimmed, env, platform);
+  if (!expanded || CONTROL_CHAR_RE.test(expanded) || !path5.isAbsolute(expanded)) {
+    return "";
+  }
+  return path5.normalize(expanded);
+}
+
+// src/utils/updater-core.ts
 var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
@@ -2211,19 +2268,19 @@ function getHomeDir(env = process.env, platform = process.platform) {
     if (driveHome) return driveHome;
     const home = env.HOME?.trim();
     if (home) return home;
-    return os5.homedir();
+    return os6.homedir();
   }
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || os5.homedir();
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os6.homedir();
 }
 function canonicalizePathForStateKey(targetPath, platform = process.platform) {
-  const resolved = path5.resolve(targetPath);
+  const resolved = path6.resolve(targetPath);
   const tail = [];
   let cur = resolved;
   let canonical = resolved;
   while (true) {
     try {
       const real = typeof realpathSync.native === "function" ? realpathSync.native(cur) : realpathSync(cur);
-      canonical = tail.length > 0 ? path5.join(real, ...tail.reverse()) : real;
+      canonical = tail.length > 0 ? path6.join(real, ...tail.reverse()) : real;
       break;
     } catch (err) {
       const code = err?.code;
@@ -2231,24 +2288,24 @@ function canonicalizePathForStateKey(targetPath, platform = process.platform) {
         canonical = resolved;
         break;
       }
-      const parent = path5.dirname(cur);
+      const parent = path6.dirname(cur);
       if (parent === cur) {
         canonical = resolved;
         break;
       }
-      tail.push(path5.basename(cur));
+      tail.push(path6.basename(cur));
       cur = parent;
     }
   }
-  const normalized = path5.resolve(canonical);
+  const normalized = path6.resolve(canonical);
   return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
 function getUpdaterPaths(env = process.env, pluginDir) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const cacheDir = custom ? path5.resolve(custom) : path5.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
+  const cacheDir = custom ? path6.resolve(custom) : path6.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
   let stateDir = cacheDir;
   if (!custom && pluginDir && pluginDir.trim()) {
-    const defaultGlobalPluginDir = path5.join(
+    const defaultGlobalPluginDir = path6.join(
       getHomeDir(env),
       ".gemini",
       "config",
@@ -2259,14 +2316,14 @@ function getUpdaterPaths(env = process.env, pluginDir) {
     const canonDefault = canonicalizePathForStateKey(defaultGlobalPluginDir);
     if (canonPlugin !== canonDefault) {
       const installKey = crypto.createHash("sha256").update(canonPlugin).digest("hex").slice(0, 16);
-      stateDir = path5.join(cacheDir, "installs", installKey);
+      stateDir = path6.join(cacheDir, "installs", installKey);
     }
   }
   return {
     cacheDir,
-    stateFile: path5.join(stateDir, "update-state.json"),
-    configFile: path5.join(cacheDir, "config.json"),
-    lockFile: path5.join(stateDir, "update.lock")
+    stateFile: path6.join(stateDir, "update-state.json"),
+    configFile: path6.join(cacheDir, "config.json"),
+    lockFile: path6.join(stateDir, "update.lock")
   };
 }
 function parseSemver(raw) {
@@ -2322,7 +2379,7 @@ async function readJsonFile(filePath) {
 }
 var tmpWriteSeq = 0;
 async function writeJsonAtomically(filePath, data) {
-  await fs4.mkdir(path5.dirname(filePath), { recursive: true });
+  await fs4.mkdir(path6.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
   await fs4.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
 `, "utf8");
@@ -2381,6 +2438,9 @@ async function resolveUpdaterSettings(env = process.env) {
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
   const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
+  const envNodePath = parseNodePathPreference(env.AGY_FAST_NODE_PATH, env);
+  const cfgNodePath = parseNodePathPreference(cfg.nodePath, env);
+  const nodePath = envNodePath || cfgNodePath || "auto";
   const repoUrl = env.AGY_FAST_REPO?.trim() || cfg.repoUrl?.trim() || DEFAULT_REPO_URL;
   return {
     mode,
@@ -2389,12 +2449,13 @@ async function resolveUpdaterSettings(env = process.env) {
     channel,
     repoUrl,
     toolLoading,
-    toolProfile
+    toolProfile,
+    nodePath
   };
 }
 async function readInstalledVersion(pluginDir) {
   const manifest = await readJsonFile(
-    path5.join(pluginDir, "plugin.json")
+    path6.join(pluginDir, "plugin.json")
   );
   if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
     return manifest.version.trim();
@@ -2421,7 +2482,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
     );
     return `[agy-fast] Auto-updated v${state.lastAppliedFrom} -> v${currentVersion} (rules/hooks active now; reload Desktop/IDE window if MCP was already running).`;
   }
-  const installerPath = path5.join(pluginDir, "scripts", "install.mjs");
+  const installerPath = path6.join(pluginDir, "scripts", "install.mjs");
   const isManualInstall = state.availableInstallKind === "symlink" || state.availableInstallKind === "dev-source" || state.availableInstallKind === "git-dirty";
   if (state.availableVersion && compareSemver(state.availableVersion, currentVersion) > 0) {
     if (state.skippedVersion === state.availableVersion || state.notifiedAvailableVersion === state.availableVersion) {
@@ -2460,7 +2521,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
   return null;
 }
 function spawnBackgroundUpdateCheck(pluginDir, env = process.env) {
-  const updaterPath = path5.join(pluginDir, "dist", "updater.mjs");
+  const updaterPath = path6.join(pluginDir, "dist", "updater.mjs");
   try {
     const child = spawn2(
       process.execPath,
@@ -2582,8 +2643,8 @@ async function main() {
       writeAndExit("{}\n");
       return;
     }
-    const pluginDir = path6.resolve(
-      path6.dirname(fileURLToPath(import.meta.url)),
+    const pluginDir = path7.resolve(
+      path7.dirname(fileURLToPath(import.meta.url)),
       ".."
     );
     const workspaceDir = await resolveSessionWorkspaceDir(
@@ -2622,7 +2683,7 @@ async function main() {
           process.env
         );
         if (shouldTriggerBackgroundCheck(state, Date.now(), settings.checkIntervalMs)) {
-          const updaterPath = path6.join(pluginDir, "dist", "updater.mjs");
+          const updaterPath = path7.join(pluginDir, "dist", "updater.mjs");
           const hasUpdater = await fs5.access(updaterPath).then(() => true).catch(() => false);
           if (hasUpdater) {
             await writeUpdateState(

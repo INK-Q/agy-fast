@@ -3588,4 +3588,205 @@ describe("installer", () => {
       await fs.rm(sbHome, { recursive: true, force: true });
     }
   });
+
+  it("pins resolved Node path in copied mcp_config.json and hooks.json, supports --node-path & AGY_FAST_NODE_PATH, and runs under empty PATH", async () => {
+    const npHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-nodepath-inst-"));
+    try {
+      const env = makeIsolatedEnv(npHome, {
+        AGY_FAST_AUTO_UPDATE: "off",
+        AGY_FAST_CACHE_DIR: path.join(npHome, ".gemini", "cache", "agy-fast"),
+      });
+      delete env.AGY_FAST_NODE_PATH;
+
+      // 1. Default copied install pins a real absolute Node executable (never bare "node")
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      const pluginDir = path.join(npHome, ".gemini", "config", "plugins", "agy-fast");
+      const mcpCfgPath = path.join(pluginDir, "mcp_config.json");
+      const hooksPath = path.join(pluginDir, "hooks.json");
+
+      const installedMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8")) as {
+        mcpServers: { fast: { command: string; args: string[] } };
+      };
+      const installedHooks = JSON.parse(await fs.readFile(hooksPath, "utf8")) as {
+        "agy-fast-snapshot": { SessionStart: Array<{ command: string }> };
+      };
+
+      assert.notEqual(installedMcp.mcpServers.fast.command, "node");
+      assert.ok(path.isAbsolute(installedMcp.mcpServers.fast.command));
+      const hookCmd = installedHooks["agy-fast-snapshot"].SessionStart[0]!.command;
+      assert.notEqual(hookCmd.startsWith("node "), true);
+
+      // Verify doctor JSON and text report nodeCommand
+      const docJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      ) as { ok: boolean; nodeCommand: string };
+      assert.equal(docJson.ok, true);
+      assert.equal(docJson.nodeCommand, installedMcp.mcpServers.fast.command);
+
+      // Verify installed mcp_config.json command actually launches MCP server even with empty PATH
+      const mcpSmokeRes = spawnSync(
+        installedMcp.mcpServers.fast.command,
+        [path.join(pluginDir, "dist", "mcp-server.mjs")],
+        {
+          env: { HOME: npHome, USERPROFILE: npHome, PATH: "" },
+          input:
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2024-11-05",
+                capabilities: {},
+                clientInfo: { name: "gui-empty-path", version: "1.0" },
+              },
+            }) +
+            "\n" +
+            JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) +
+            "\n",
+          encoding: "utf8",
+          windowsHide: true,
+        },
+      );
+      assert.equal(mcpSmokeRes.status, 0, mcpSmokeRes.stderr);
+      const listLine = mcpSmokeRes.stdout.trim().split(/\r?\n/)[1]!;
+      assert.equal(JSON.parse(listLine).result.tools.length, 5);
+
+      // Verify installed hooks.json runs cleanly under empty PATH (GUI host simulation)
+      const wsDir = path.join(npHome, "gui-ws");
+      await fs.mkdir(wsDir, { recursive: true });
+      await fs.writeFile(path.join(wsDir, "package.json"), '{"name":"gui-test-ws"}', "utf8");
+      const hookSmokeRes = spawnSync(hookCmd, {
+        cwd: pluginDir,
+        shell: true,
+        env: {
+          HOME: npHome,
+          USERPROFILE: npHome,
+          PATH: "",
+          PLUGIN_ROOT: pluginDir,
+          AGY_FAST_AUTO_UPDATE: "off",
+        },
+        input: JSON.stringify({ cwd: wsDir, workspacePaths: [wsDir] }),
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      assert.equal(hookSmokeRes.status, 0, hookSmokeRes.stderr);
+      assert.match(hookSmokeRes.stdout, /gui-test-ws/);
+
+      // 2. config --node-path node persists bare "node" and reverts mcp_config.json + hooks.json,
+      //    and doctor surfaces an actionable GUI hint without failing
+      const bareOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--no-acp", "--node-path", "node"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(bareOut, /nodePath\s+: node/);
+      assert.match(bareOut, /Applied nodePath='node'/);
+
+      const bareMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8")) as {
+        mcpServers: { fast: { command: string } };
+      };
+      const bareHooks = JSON.parse(await fs.readFile(hooksPath, "utf8")) as {
+        "agy-fast-snapshot": { SessionStart: Array<{ command: string }> };
+      };
+      assert.equal(bareMcp.mcpServers.fast.command, "node");
+      assert.match(bareHooks["agy-fast-snapshot"].SessionStart[0]!.command, /^node -e /);
+
+      const bareDocOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(bareDocOut, /MCP command\s+: bare "node"/);
+
+      // 3. config --reset clears nodePath back to auto and re-pins absolute Node path
+      const resetJson = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "config", "--no-acp", "--reset", "--json"],
+          { env, encoding: "utf8" },
+        ),
+      ) as { saved: Record<string, unknown>; effective: Record<string, unknown> };
+      assert.equal("nodePath" in resetJson.saved, false);
+      assert.equal("nodePath" in resetJson.effective, false);
+
+      const repinnedMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8")) as {
+        mcpServers: { fast: { command: string } };
+      };
+      assert.notEqual(repinnedMcp.mcpServers.fast.command, "node");
+      assert.ok(path.isAbsolute(repinnedMcp.mcpServers.fast.command));
+
+      // 4. Explicit --node-path <execPath> & AGY_FAST_NODE_PATH env override
+      const explicitOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--no-acp", `--node-path=${process.execPath}`, "--json"],
+        { env, encoding: "utf8" },
+      );
+      const explicitJson = JSON.parse(explicitOut) as {
+        saved: { nodePath?: string };
+        effective: { nodePath?: string };
+      };
+      assert.equal(explicitJson.saved.nodePath, path.normalize(process.execPath));
+      assert.equal(explicitJson.effective.nodePath, path.normalize(process.execPath));
+
+      const envOverrideJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--json"], {
+          env: { ...env, AGY_FAST_NODE_PATH: "node" },
+          encoding: "utf8",
+        }),
+      ) as { effective: { nodePath?: string }; envOverrides: Record<string, string> };
+      assert.equal(envOverrideJson.effective.nodePath, "node");
+      assert.equal(envOverrideJson.envOverrides.nodePath, "AGY_FAST_NODE_PATH");
+
+      // 5. mcp-config supports --node-path auto while keeping default bare "node"
+      const mcpCfgAuto = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "mcp-config", "--quiet", "--node-path", "auto"],
+          { env, encoding: "utf8" },
+        ),
+      ) as { mcpServers: { "agy-fast": { command: string } } };
+      assert.notEqual(mcpCfgAuto.mcpServers["agy-fast"].command, "node");
+      assert.ok(path.isAbsolute(mcpCfgAuto.mcpServers["agy-fast"].command));
+
+      // 6. doctor fails clearly when mcp_config.json points to a missing Node executable
+      const brokenMcp = JSON.parse(await fs.readFile(mcpCfgPath, "utf8")) as {
+        mcpServers: { fast: { command: string } };
+      };
+      brokenMcp.mcpServers.fast.command = path.join(npHome, "missing-node-bin");
+      await fs.writeFile(mcpCfgPath, `${JSON.stringify(brokenMcp, null, 2)}\n`, "utf8");
+      const brokenRes = spawnSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--no-acp", "--json"],
+        { env, encoding: "utf8" },
+      );
+      assert.notEqual(brokenRes.status, 0);
+      const brokenJson = JSON.parse(brokenRes.stdout) as { ok: boolean; mcpError: string };
+      assert.equal(brokenJson.ok, false);
+      assert.match(brokenJson.mcpError, /Configured MCP Node\.js executable not found/);
+
+      // 7. Reject invalid --node-path values and unsupported command combinations
+      for (const [badArgs, pattern] of [
+        [["config", "--node-path="], /Missing value after --node-path/],
+        [["config", "--node-path", path.join(npHome, "no-such-node")], /Invalid value after --node-path/],
+        [["doctor", "--node-path", "auto"], /--node-path is only supported/],
+        [["config", "--reset", "--node-path", "node"], /--reset cannot be combined/],
+      ] as Array<[string[], RegExp]>) {
+        const res = spawnSync(process.execPath, [INSTALL_SCRIPT, ...badArgs], {
+          env,
+          encoding: "utf8",
+        });
+        assert.notEqual(res.status, 0);
+        assert.match(res.stderr, pattern);
+      }
+    } finally {
+      await fs.rm(npHome, { recursive: true, force: true });
+    }
+  });
 });

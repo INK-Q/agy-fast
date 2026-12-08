@@ -60,6 +60,7 @@ const CONFIG_PREFERENCE_KEYS = [
   "editsFormat",
   "toolLoading",
   "toolProfile",
+  "nodePath",
   "spill",
 ];
 const KNOWN_COMMANDS = new Set([
@@ -256,6 +257,455 @@ function parseSpillConfigValue(val) {
   return null;
 }
 
+const EPHEMERAL_NODE_PATH_RE = /(?:^|[\\/])fnm_multishells?(?:[_\\/]|$)/i;
+const HOMEBREW_CELLAR_NODE_RE = /^(.*)\/Cellar\/(node(?:@[^/]+)?)\/[^/]+\/bin\/node$/;
+const POSIX_HOOK_TAIL_MARKER = '; [ -n "$N" ] && exec "$N" ';
+const POSIX_HOOK_END_SUFFIX = " || printf '{}'";
+
+function getEnvValueCaseAware(env, key, platform = process.platform) {
+  if (env[key] !== undefined) return env[key];
+  if (platform !== "win32") return undefined;
+  const upper = key.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper && v !== undefined) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+function parseNodePathValue(raw, env = process.env, platform = process.platform) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("-") || CONTROL_CHAR_RE.test(trimmed)) {
+    return "";
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "auto") return "auto";
+  if (lower === "node" || lower === "bare") return "node";
+  const expanded = expandHomePrefix(trimmed, env, platform);
+  if (!expanded || CONTROL_CHAR_RE.test(expanded) || !path.isAbsolute(expanded)) {
+    return "";
+  }
+  return path.normalize(expanded);
+}
+
+function safeRealpathSync(targetPath) {
+  try {
+    return typeof fsSync.realpathSync.native === "function"
+      ? fsSync.realpathSync.native(targetPath)
+      : fsSync.realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function isExecutableFileSync(filePath, platform = process.platform) {
+  try {
+    const st = fsSync.statSync(filePath);
+    if (!st.isFile()) return false;
+    if (platform !== "win32") {
+      fsSync.accessSync(filePath, fsConstants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isEphemeralNodePath(candidatePath, env = process.env, platform = process.platform) {
+  const normalized = path.resolve(candidatePath);
+  if (EPHEMERAL_NODE_PATH_RE.test(normalized)) {
+    return true;
+  }
+  const cmp = toComparePath(normalized, platform);
+  const tmpRoots = new Set();
+  const envTmp =
+    getEnvValueCaseAware(env, "TMPDIR", platform) ||
+    getEnvValueCaseAware(env, "TEMP", platform);
+  if (envTmp) {
+    tmpRoots.add(toComparePath(envTmp, platform));
+    const realEnvTmp = safeRealpathSync(envTmp);
+    if (realEnvTmp) tmpRoots.add(toComparePath(realEnvTmp, platform));
+  } else {
+    const osTmp = os.tmpdir();
+    if (osTmp) {
+      tmpRoots.add(toComparePath(osTmp, platform));
+      const realTmp = safeRealpathSync(osTmp);
+      if (realTmp) tmpRoots.add(toComparePath(realTmp, platform));
+    }
+  }
+  for (const root of tmpRoots) {
+    const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+    if (cmp.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isElectronNodeProcess(env = process.env, platform = process.platform) {
+  const raw = getEnvValueCaseAware(env, "ELECTRON_RUN_AS_NODE", platform)?.trim().toLowerCase();
+  return Boolean(raw && raw !== "0" && raw !== "false");
+}
+
+function probeNodeMajorSync(binPath) {
+  try {
+    const res = spawnSync(binPath, ["-p", "process.versions.node"], {
+      encoding: "utf8",
+      timeout: 3000,
+      windowsHide: true,
+    });
+    if (res.error || res.status !== 0) return null;
+    const match = /^v?(\d+)\.\d+\.\d+/.exec((res.stdout || "").trim());
+    if (!match) return null;
+    const major = Number.parseInt(match[1], 10);
+    return Number.isInteger(major) ? major : null;
+  } catch {
+    return null;
+  }
+}
+
+function getRawPathEntriesSync(env = process.env, platform = process.platform) {
+  const rawPath = getEnvValueCaseAware(env, "PATH", platform) || "";
+  const entries = [];
+  for (const raw of rawPath.split(path.delimiter)) {
+    let entry = raw.trim();
+    if (!entry) continue;
+    if (
+      platform === "win32" &&
+      entry.startsWith('"') &&
+      entry.endsWith('"') &&
+      entry.length >= 2
+    ) {
+      entry = entry.slice(1, -1).trim();
+    }
+    entry = expandHomePrefix(entry, env, platform);
+    if (entry && path.isAbsolute(entry)) {
+      entries.push(entry);
+    }
+  }
+  return entries;
+}
+
+function isAgyNodeWrapperPath(candidatePath) {
+  const base = path.basename(candidatePath).toLowerCase();
+  return base === "agy-node" || base === "agy-node.cmd";
+}
+
+function listPosixNvmNodeCandidates(home) {
+  const nvmDir = path.join(home, ".nvm", "versions", "node");
+  try {
+    const dirs = fsSync
+      .readdirSync(nvmDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && /^v?\d+\.\d+\.\d+$/.test(d.name))
+      .map((d) => d.name)
+      .sort((a, b) => {
+        const pa = a.replace(/^v/, "").split(".").map(Number);
+        const pb = b.replace(/^v/, "").split(".").map(Number);
+        for (let i = 0; i < 3; i++) {
+          if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pb[i] ?? 0) - (pa[i] ?? 0);
+        }
+        return 0;
+      });
+    return dirs.map((d) => path.join(nvmDir, d, "bin", "node"));
+  } catch {
+    return [];
+  }
+}
+
+function getKnownPosixNodePaths(home) {
+  return [
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+    "/home/linuxbrew/.linuxbrew/bin/node",
+    "/opt/local/bin/node",
+    "/usr/bin/node",
+    path.join(home, ".nvm", "current", "bin", "node"),
+    path.join(home, ".local", "share", "fnm", "aliases", "default", "bin", "node"),
+    path.join(home, ".local", "bin", "node"),
+    path.join(home, ".volta", "bin", "node"),
+  ];
+}
+
+function getKnownWindowsNodePaths(env, home, platform) {
+  const out = [];
+  const nvmSym = getEnvValueCaseAware(env, "NVM_SYMLINK", platform)?.trim();
+  if (nvmSym) out.push(path.join(nvmSym, "node.exe"));
+  const progFiles = getEnvValueCaseAware(env, "ProgramFiles", platform)?.trim();
+  if (progFiles) out.push(path.join(progFiles, "nodejs", "node.exe"));
+  const progFilesX86 = getEnvValueCaseAware(env, "ProgramFiles(x86)", platform)?.trim();
+  if (progFilesX86) out.push(path.join(progFilesX86, "nodejs", "node.exe"));
+  const localAppData = getEnvValueCaseAware(env, "LOCALAPPDATA", platform)?.trim();
+  if (localAppData) out.push(path.join(localAppData, "Programs", "nodejs", "node.exe"));
+  out.push(path.join(home, "scoop", "apps", "nodejs", "current", "node.exe"));
+  out.push(path.join(home, "scoop", "apps", "nodejs-lts", "current", "node.exe"));
+  return out;
+}
+
+function resolveAutoNodeCommand({
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  existingCommand = null,
+  probeNodeMajor = probeNodeMajorSync,
+} = {}) {
+  const home = getHomeDir(env, platform);
+  const existing =
+    typeof existingCommand === "string" && existingCommand.trim()
+      ? existingCommand.trim()
+      : null;
+
+  if (!isElectronNodeProcess(env, platform) && execPath && path.isAbsolute(execPath)) {
+    const execReal = safeRealpathSync(execPath) ?? path.resolve(execPath);
+    const execRealCmp = toComparePath(execReal, platform);
+
+    const names = platform === "win32" ? ["node.exe"] : ["node"];
+    for (const dir of getRawPathEntriesSync(env, platform)) {
+      for (const name of names) {
+        const cand = path.join(dir, name);
+        if (isEphemeralNodePath(cand, env, platform)) continue;
+        if (!isExecutableFileSync(cand, platform)) continue;
+        const real = safeRealpathSync(cand);
+        if (real && toComparePath(real, platform) === execRealCmp) {
+          return { command: cand, source: "path-symlink" };
+        }
+      }
+    }
+
+    if (platform !== "win32") {
+      const m = HOMEBREW_CELLAR_NODE_RE.exec(execReal.replace(/\\/g, "/"));
+      if (m) {
+        const prefix = m[1];
+        const pkg = m[2];
+        for (const cand of [
+          path.join(prefix, "bin", "node"),
+          path.join(prefix, "opt", pkg, "bin", "node"),
+        ]) {
+          if (!isExecutableFileSync(cand, platform)) continue;
+          const real = safeRealpathSync(cand);
+          if (real && toComparePath(real, platform) === execRealCmp) {
+            return { command: cand, source: "homebrew-prefix" };
+          }
+        }
+      }
+    }
+
+    const knownPaths =
+      platform === "win32"
+        ? getKnownWindowsNodePaths(env, home, platform)
+        : getKnownPosixNodePaths(home);
+    for (const cand of knownPaths) {
+      if (!isExecutableFileSync(cand, platform)) continue;
+      const real = safeRealpathSync(cand);
+      if (real && toComparePath(real, platform) === execRealCmp) {
+        return { command: cand, source: "known-symlink" };
+      }
+    }
+
+    if (
+      existing &&
+      path.isAbsolute(existing) &&
+      !isEphemeralNodePath(existing, env, platform) &&
+      isExecutableFileSync(existing, platform)
+    ) {
+      const existingReal = safeRealpathSync(existing);
+      if (existingReal && toComparePath(existingReal, platform) === execRealCmp) {
+        return { command: existing, source: "existing-command" };
+      }
+    }
+
+    const safeExec = isEphemeralNodePath(execPath, env, platform) ? execReal : execPath;
+    if (isExecutableFileSync(safeExec, platform)) {
+      return { command: safeExec, source: "exec-path" };
+    }
+  }
+
+  const standaloneCandidates = [];
+  if (
+    existing &&
+    path.isAbsolute(existing) &&
+    !isAgyNodeWrapperPath(existing) &&
+    !isEphemeralNodePath(existing, env, platform)
+  ) {
+    standaloneCandidates.push(existing);
+  }
+  const pathNames = platform === "win32" ? ["node.exe"] : ["node"];
+  for (const dir of getRawPathEntriesSync(env, platform)) {
+    for (const name of pathNames) {
+      const cand = path.join(dir, name);
+      if (!isEphemeralNodePath(cand, env, platform)) {
+        standaloneCandidates.push(cand);
+      }
+    }
+  }
+  if (platform === "win32") {
+    standaloneCandidates.push(...getKnownWindowsNodePaths(env, home, platform));
+  } else {
+    standaloneCandidates.push(...getKnownPosixNodePaths(home), ...listPosixNvmNodeCandidates(home));
+  }
+
+  const seen = new Set();
+  for (const cand of standaloneCandidates) {
+    const key = toComparePath(cand, platform);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!isExecutableFileSync(cand, platform)) continue;
+    const major = probeNodeMajor(cand);
+    if (major !== null && major >= 20) {
+      return { command: cand, source: "electron-fallback-node" };
+    }
+  }
+
+  const agyCandidates = [];
+  const envAgyNode = getEnvValueCaseAware(env, "ANTIGRAVITY_NODE_PATH", platform)?.trim();
+  if (envAgyNode && path.isAbsolute(envAgyNode)) {
+    agyCandidates.push(envAgyNode);
+  }
+  if (platform === "darwin") {
+    agyCandidates.push(
+      path.join(home, "Library", "Application Support", "Antigravity", "bin", "agy-node"),
+    );
+  } else if (platform === "win32") {
+    const appData = getEnvValueCaseAware(env, "APPDATA", platform)?.trim();
+    if (appData) agyCandidates.push(path.join(appData, "Antigravity", "bin", "agy-node.cmd"));
+  } else {
+    agyCandidates.push(path.join(home, ".antigravity", "bin", "agy-node"));
+  }
+  for (const cand of agyCandidates) {
+    if (!isExecutableFileSync(cand, platform)) continue;
+    const major = probeNodeMajor(cand);
+    if (major !== null && major >= 20) {
+      return { command: cand, source: "agy-node" };
+    }
+  }
+
+  return { command: "node", source: "bare-fallback" };
+}
+
+function resolveNodeCommandForPlugin({
+  modeOrPath = "auto",
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  existingCommand = null,
+  probeNodeMajor = probeNodeMajorSync,
+} = {}) {
+  const mode = parseNodePathValue(modeOrPath, env, platform) || "auto";
+  if (mode === "node") {
+    return { command: "node", source: "explicit-bare" };
+  }
+  if (mode !== "auto") {
+    if (isExecutableFileSync(mode, platform)) {
+      const execReal = !isElectronNodeProcess(env, platform) ? safeRealpathSync(execPath) : null;
+      const modeReal = safeRealpathSync(mode);
+      if (
+        execReal &&
+        modeReal &&
+        toComparePath(execReal, platform) === toComparePath(modeReal, platform)
+      ) {
+        return { command: mode, source: "explicit-path" };
+      }
+      const major = probeNodeMajor(mode);
+      if (major !== null && major >= 20) {
+        return { command: mode, source: "explicit-path" };
+      }
+    }
+    const autoRes = resolveAutoNodeCommand({
+      env,
+      platform,
+      execPath,
+      existingCommand,
+      probeNodeMajor,
+    });
+    return { command: autoRes.command, source: "explicit-fallback-auto" };
+  }
+  return resolveAutoNodeCommand({
+    env,
+    platform,
+    execPath,
+    existingCommand,
+    probeNodeMajor,
+  });
+}
+
+function extractSessionStartNodeArgs(command) {
+  if (typeof command !== "string") return null;
+  const trimmed = command.trim();
+  const bareMatch = /^node\s+([\s\S]+)$/.exec(trimmed);
+  if (bareMatch?.[1]) {
+    return bareMatch[1];
+  }
+  const winMatch = /^call\s+"[^"]+"\s+([\s\S]+)$/.exec(trimmed);
+  if (winMatch?.[1]) {
+    return winMatch[1];
+  }
+  const markerIdx = trimmed.indexOf(POSIX_HOOK_TAIL_MARKER);
+  if (markerIdx !== -1 && trimmed.endsWith(POSIX_HOOK_END_SUFFIX)) {
+    const start = markerIdx + POSIX_HOOK_TAIL_MARKER.length;
+    const end = trimmed.length - POSIX_HOOK_END_SUFFIX.length;
+    if (end > start) {
+      return trimmed.slice(start, end);
+    }
+  }
+  return null;
+}
+
+function extractPinnedHookNodePath(command) {
+  if (typeof command !== "string") return null;
+  const trimmed = command.trim();
+  const winMatch = /^call\s+"([^"]+)"\s+/.exec(trimmed);
+  if (winMatch?.[1]) {
+    return winMatch[1];
+  }
+  if (trimmed.startsWith("N='")) {
+    const endQuoteIdx = trimmed.indexOf("'; [ -f \"$N\" ]");
+    if (endQuoteIdx > 3) {
+      return trimmed.slice(3, endQuoteIdx).replace(/'\\''/g, "'");
+    }
+  }
+  return null;
+}
+
+function renderSessionStartHookCommand(nodeArgs, nodeCommand, platform = process.platform) {
+  if (nodeCommand === "node") {
+    return `node ${nodeArgs}`;
+  }
+  if (CONTROL_CHAR_RE.test(nodeCommand)) {
+    throw new Error(`Unsafe control character in Node executable path: ${nodeCommand}`);
+  }
+  if (platform === "win32") {
+    if (nodeCommand.includes('"')) {
+      throw new Error(`Unsafe quote character in Windows Node executable path: ${nodeCommand}`);
+    }
+    return `call "${nodeCommand}" ${nodeArgs}`;
+  }
+  const quoted = `'${escapePosixSingleQuoted(nodeCommand)}'`;
+  return (
+    `N=${quoted}; ` +
+    `[ -f "$N" ] && [ -x "$N" ] || { ` +
+    `N=''; ` +
+    `for c in "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node /home/linuxbrew/.linuxbrew/bin/node /opt/local/bin/node /usr/bin/node "\${HOME:+$HOME/.local/bin/node}" "\${HOME:+$HOME/.volta/bin/node}" "\${HOME:+$HOME/.local/share/fnm/aliases/default/bin/node}" "\${HOME:+$HOME/.nvm/current/bin/node}" "\${ANTIGRAVITY_NODE_PATH:-}" "\${HOME:+$HOME/Library/Application Support/Antigravity/bin/agy-node}"; do ` +
+    `[ -n "$c" ] && [ -f "$c" ] && [ -x "$c" ] && N="$c" && break; ` +
+    `done; :; }; ` +
+    `[ -n "$N" ] && exec "$N" ${nodeArgs}${POSIX_HOOK_END_SUFFIX}`
+  );
+}
+
+function assertValidExplicitNodePath(nodePath) {
+  if (!isExecutableFileSync(nodePath)) {
+    throw new Error(
+      `Invalid value after --node-path '${nodePath}': executable file not found.`,
+    );
+  }
+  const major = probeNodeMajorSync(nodePath);
+  if (major === null || major < 20) {
+    throw new Error(
+      `Invalid value after --node-path '${nodePath}': executable must be Node.js >= 20 (found ${major === null ? "non-Node executable" : `v${major}`}).`,
+    );
+  }
+}
+
 function isOwnedByCurrentUser(st) {
   return process.platform === "win32" || st.uid === process.getuid();
 }
@@ -435,6 +885,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const savedEditsFormat = parseEditsFormat(cfg.editsFormat) || null;
   const savedToolLoading = parseToolLoadingValue(cfg.toolLoading) || null;
   const savedToolProfile = parseToolProfileValue(cfg.toolProfile) || null;
+  const savedNodePath = parseNodePathValue(cfg.nodePath, env) || null;
   const savedSpill = parseSpillConfigValue(cfg.spill);
 
   const envAutoUpdate = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
@@ -446,6 +897,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const envEditsFormat = parseEditsFormat(env.AGY_FAST_EDITS_FORMAT);
   const envToolLoading = parseToolLoadingValue(env.AGY_FAST_TOOL_LOADING);
   const envToolProfile = parseToolProfileValue(env.AGY_FAST_PROFILE);
+  const envNodePath = parseNodePathValue(env.AGY_FAST_NODE_PATH, env);
   const rawEnvSpill = typeof env.AGY_FAST_SPILL === "string" ? env.AGY_FAST_SPILL.trim() : "";
   const envSpill = rawEnvSpill ? !SPILL_DISABLED_VALUES.has(rawEnvSpill.toLowerCase()) : null;
 
@@ -457,6 +909,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     editsFormat: savedEditsFormat,
     toolLoading: savedToolLoading,
     toolProfile: savedToolProfile,
+    ...(savedNodePath ? { nodePath: savedNodePath } : {}),
     spill: savedSpill,
   };
 
@@ -468,6 +921,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     editsFormat: envEditsFormat || savedEditsFormat || "auto",
     toolLoading: envToolLoading || savedToolLoading || "eager",
     toolProfile: envToolProfile || savedToolProfile || "full",
+    ...(envNodePath || savedNodePath ? { nodePath: envNodePath || savedNodePath } : {}),
     spill: envSpill !== null ? envSpill : savedSpill !== null ? savedSpill : true,
   };
 
@@ -479,6 +933,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   if (envEditsFormat) envOverrides.editsFormat = "AGY_FAST_EDITS_FORMAT";
   if (envToolLoading) envOverrides.toolLoading = "AGY_FAST_TOOL_LOADING";
   if (envToolProfile) envOverrides.toolProfile = "AGY_FAST_PROFILE";
+  if (envNodePath) envOverrides.nodePath = "AGY_FAST_NODE_PATH";
   if (envSpill !== null) envOverrides.spill = "AGY_FAST_SPILL";
 
   const invalidEnvOverrides = {};
@@ -486,6 +941,12 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     invalidEnvOverrides.repoUrl = {
       envVar: "AGY_FAST_REPO",
       value: env.AGY_FAST_REPO.trim(),
+    };
+  }
+  if (typeof env.AGY_FAST_NODE_PATH === "string" && env.AGY_FAST_NODE_PATH.trim() && !envNodePath) {
+    invalidEnvOverrides.nodePath = {
+      envVar: "AGY_FAST_NODE_PATH",
+      value: env.AGY_FAST_NODE_PATH.trim(),
     };
   }
 
@@ -599,6 +1060,7 @@ function parseArgs(argv) {
   let editsFormat = "";
   let toolLoading = "";
   let toolProfile = "";
+  let nodePath = "";
   let spill = null;
   let mcpHost = "";
   let mcpToolsRaw = null;
@@ -758,6 +1220,30 @@ function parseArgs(argv) {
         );
       }
       toolProfile = norm;
+    } else if (matchFlag(a, "--node-path")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--node-path",
+        false,
+        "Missing value after --node-path (expected: auto | node | /path/to/node)",
+      );
+      i = nextIdx;
+      const trimmed = value.trim();
+      const lower = trimmed.toLowerCase();
+      if (lower === "auto") {
+        nodePath = "auto";
+      } else if (lower === "node" || lower === "bare") {
+        nodePath = "node";
+      } else {
+        if (trimmed.startsWith("-")) {
+          throw new Error(
+            `Invalid value after --node-path '${value}' (expected: auto | node | /path/to/node)`,
+          );
+        }
+        const expanded = expandHomePrefix(trimmed);
+        nodePath = path.resolve(expanded);
+      }
     } else if (matchFlag(a, "--spill")) {
       const { value, nextIdx } = consumeFlagValue(
         args,
@@ -910,6 +1396,7 @@ function parseArgs(argv) {
     editsFormat,
     toolLoading,
     toolProfile,
+    nodePath,
     spill,
     mcpHost,
     mcpToolsRaw,
@@ -993,13 +1480,27 @@ function validateCommandOptions(opts) {
       "--profile is only supported with 'install', 'update', 'config', 'mcp-config', or 'swarm-brief'.",
     );
   }
+  if (
+    opts.nodePath &&
+    !["install", "update", "config", "mcp-config"].includes(opts.command)
+  ) {
+    throw new Error(
+      "--node-path is only supported with 'install', 'update', 'config', or 'mcp-config'.",
+    );
+  }
   if (opts.toolProfile && opts.mcpToolsRaw !== null) {
     throw new Error("Cannot combine --profile and --tools; specify one or the other.");
   }
-  if (opts.reset && (configMutationFlags.length > 0 || opts.toolLoading || opts.toolProfile)) {
+  if (
+    opts.reset &&
+    (configMutationFlags.length > 0 || opts.toolLoading || opts.toolProfile || opts.nodePath)
+  ) {
     throw new Error(
-      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --spill).",
+      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --node-path, --spill).",
     );
+  }
+  if (opts.nodePath && opts.nodePath !== "auto" && opts.nodePath !== "node") {
+    assertValidExplicitNodePath(opts.nodePath);
   }
 
   if (opts.useLink && opts.command !== "install") {
@@ -1069,6 +1570,7 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager)
   --profile full|readonly|minimal
                                 Configure enabled MCP tool preset (default full)
+  --node-path auto|node|<path>  Pin Node.js executable in copied configs (default auto)
   --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
   --reset                       (config) Clear persisted preferences in config.json
   --json                        (doctor, status, config) Emit structured JSON output
@@ -1892,11 +2394,11 @@ async function removeTargetPath(targetPath, stat, { quiet = false } = {}) {
   await fs.rm(targetPath, { force: true });
 }
 
-async function verifyMcpServerLive(mcpScriptPath, extraArgs = []) {
+async function verifyMcpServerLive(mcpScriptPath, extraArgs = [], nodeExecutable = process.execPath) {
   const cleanMcpEnv = { ...process.env };
   delete cleanMcpEnv.AGY_FAST_TOOLS;
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [mcpScriptPath, ...extraArgs], {
+    const child = spawn(nodeExecutable, [mcpScriptPath, ...extraArgs], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env: cleanMcpEnv,
@@ -2128,6 +2630,16 @@ async function resolveEffectiveToolLoading(explicitOverride = "") {
   return parseToolLoadingValue(cfg.toolLoading) || "eager";
 }
 
+async function resolveEffectiveNodePath(explicitOverride = "") {
+  const explicit = parseNodePathValue(explicitOverride);
+  if (explicit) return explicit;
+  const fromEnv = parseNodePathValue(process.env.AGY_FAST_NODE_PATH || "");
+  if (fromEnv) return fromEnv;
+  const cfgPath = path.join(getUpdaterCacheDir(), "config.json");
+  const cfg = (await readJsonSafe(cfgPath)) || {};
+  return parseNodePathValue(cfg.nodePath) || "auto";
+}
+
 async function resolveEffectiveToolProfile(explicitOverride = "") {
   const explicit = parseToolProfileValue(explicitOverride);
   if (explicit) return explicit;
@@ -2188,7 +2700,12 @@ function sameToolSet(a, b) {
   return sa.length === sb.length && sa.every((v, idx) => v === sb[idx]);
 }
 
-async function applyToolLoadingToCopiedPluginDir(pluginDir, mode, profile = "full") {
+async function applyToolLoadingToCopiedPluginDir(
+  pluginDir,
+  mode,
+  profile = "full",
+  nodeCommand = null,
+) {
   const dirStat = await lstatSafe(pluginDir);
   if (!dirStat) return { applied: false, reason: "missing" };
   if (dirStat.isSymbolicLink()) return { applied: false, reason: "symlink" };
@@ -2202,6 +2719,10 @@ async function applyToolLoadingToCopiedPluginDir(pluginDir, mode, profile = "ful
   }
   const effectiveProfile = parseToolProfileValue(profile) || "full";
   const enabledTools = TOOL_PROFILES[effectiveProfile] || EXPECTED_MCP_TOOLS;
+
+  if (typeof nodeCommand === "string" && nodeCommand.trim()) {
+    cfg.mcpServers.fast.command = nodeCommand.trim();
+  }
 
   if (Array.isArray(cfg.mcpServers.fast.args)) {
     const cleanedArgs = [];
@@ -2243,6 +2764,51 @@ async function applyToolLoadingToCopiedPluginDir(pluginDir, mode, profile = "ful
     }
   }
   return { applied: true, reason: null, enabledTools };
+}
+
+async function applyNodeCommandToCopiedHooks(pluginDir, nodeCommand) {
+  if (typeof nodeCommand !== "string" || !nodeCommand.trim()) {
+    return { applied: false, reason: "no-node-command" };
+  }
+  const dirStat = await lstatSafe(pluginDir);
+  if (!dirStat) return { applied: false, reason: "missing" };
+  if (dirStat.isSymbolicLink()) return { applied: false, reason: "symlink" };
+  if (await pathExists(path.join(pluginDir, ".git"))) {
+    return { applied: false, reason: "git-clone" };
+  }
+  const hooksPath = path.join(pluginDir, "hooks.json");
+  const cfg = await readJsonSafe(hooksPath);
+  const sessionStart = cfg?.["agy-fast-snapshot"]?.SessionStart;
+  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
+    return { applied: false, reason: "invalid-hooks-config" };
+  }
+  let changed = false;
+  for (const entry of sessionStart) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (typeof entry.command !== "string") continue;
+    const nodeArgs = extractSessionStartNodeArgs(entry.command);
+    if (!nodeArgs) continue;
+    const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand.trim());
+    if (nextCmd !== entry.command) {
+      entry.command = nextCmd;
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return { applied: true, reason: null };
+  }
+  const tmpPath = `${hooksPath}.tmp.${process.pid}.${Date.now()}`;
+  await fs.writeFile(tmpPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
+  try {
+    await fs.rename(tmpPath, hooksPath);
+  } catch {
+    try {
+      await fs.copyFile(tmpPath, hooksPath);
+    } finally {
+      await fs.rm(tmpPath, { force: true }).catch(() => {});
+    }
+  }
+  return { applied: true, reason: null };
 }
 
 async function snapshotLocalRuleFiles(pluginDir) {
@@ -2705,12 +3271,16 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
         }
         throw syncErr;
       }
-      if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
+      if (opts.effectiveToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
         await applyToolLoadingToCopiedPluginDir(
           isolated.pluginDir,
           opts.effectiveToolLoading || "eager",
           opts.effectiveToolProfile || "full",
+          opts.effectiveNodeCommand || null,
         );
+      }
+      if (opts.effectiveNodeCommand) {
+        await applyNodeCommandToCopiedHooks(isolated.pluginDir, opts.effectiveNodeCommand);
       }
       await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
       if (primaryLocalRules.length > 0) {
@@ -2732,12 +3302,16 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   if (mode !== "copied-in-place") {
     if (shouldCopyIsolated) {
       await copyRuntimeFiles(resolvedSrc, isolated.pluginDir);
-      if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
+      if (opts.effectiveToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
         await applyToolLoadingToCopiedPluginDir(
           isolated.pluginDir,
           opts.effectiveToolLoading || "eager",
           opts.effectiveToolProfile || "full",
+          opts.effectiveNodeCommand || null,
         );
+      }
+      if (opts.effectiveNodeCommand) {
+        await applyNodeCommandToCopiedHooks(isolated.pluginDir, opts.effectiveNodeCommand);
       }
       await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
       if (primaryLocalRules.length > 0) {
@@ -2752,12 +3326,16 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
         const code = err?.code;
         if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
           await copyRuntimeFiles(resolvedSrc, isolated.pluginDir);
-          if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
+          if (opts.effectiveToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
             await applyToolLoadingToCopiedPluginDir(
               isolated.pluginDir,
               opts.effectiveToolLoading || "eager",
               opts.effectiveToolProfile || "full",
+              opts.effectiveNodeCommand || null,
             );
+          }
+          if (opts.effectiveNodeCommand) {
+            await applyNodeCommandToCopiedHooks(isolated.pluginDir, opts.effectiveNodeCommand);
           }
           await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
           if (!opts.useLink) {
@@ -3460,6 +4038,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     mcpError: null,
     hookError: null,
     version: null,
+    nodeCommand: null,
     mcpTools: [],
     hookLatencyMs: null,
     hookBytes: null,
@@ -3533,6 +4112,12 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const mcpPath = path.join(targetDir, "dist", "mcp-server.mjs");
   const hookPath = path.join(targetDir, "dist", "session-start.mjs");
   const installedMcpCfg = await readJsonSafe(path.join(targetDir, "mcp_config.json"));
+  const installedHooksCfg = await readJsonSafe(path.join(targetDir, "hooks.json"));
+  const configuredMcpCommand =
+    typeof installedMcpCfg?.mcpServers?.fast?.command === "string"
+      ? installedMcpCfg.mcpServers.fast.command.trim()
+      : "";
+  const isExplicitMcpNode = Boolean(configuredMcpCommand && configuredMcpCommand !== "node");
   const { configuredTools, mcpServerArgs } = extractConfiguredMcpTools(installedMcpCfg);
   const mcpConfigTools = configuredTools || EXPECTED_MCP_TOOLS;
   const installedProfile = configuredTools ? inferToolProfileFromList(configuredTools) : "full";
@@ -3541,8 +4126,14 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     const mcpStat = await fs.stat(mcpPath);
     if (!mcpStat.isFile()) {
       report.mcpError = `MCP server entrypoint is not a file: ${mcpPath}`;
+    } else if (isExplicitMcpNode && !(await isExecutableFile(configuredMcpCommand))) {
+      report.mcpError = `Configured MCP Node.js executable not found or not executable: ${configuredMcpCommand}`;
     } else {
-      mcpCheck = await verifyMcpServerLive(mcpPath, mcpServerArgs);
+      mcpCheck = await verifyMcpServerLive(
+        mcpPath,
+        mcpServerArgs,
+        isExplicitMcpNode ? configuredMcpCommand : process.execPath,
+      );
     }
   } catch (err) {
     if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
@@ -3553,10 +4144,20 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   }
 
   let hookCheck = { durationMs: null, bytes: 0 };
+  let hookNodeMissing = "";
+  const hookCmd = installedHooksCfg?.["agy-fast-snapshot"]?.SessionStart?.[0]?.command;
+  const pinnedHookNode = typeof hookCmd === "string" ? extractPinnedHookNodePath(hookCmd) : null;
   try {
     const hookStat = await fs.stat(hookPath);
     if (!hookStat.isFile()) {
       report.hookError = `SessionStart hook entrypoint is not a file: ${hookPath}`;
+    } else if (pinnedHookNode && !(await isExecutableFile(pinnedHookNode))) {
+      if (process.platform === "win32") {
+        report.hookError = `Configured SessionStart Node.js executable not found or not executable: ${pinnedHookNode}`;
+      } else {
+        hookNodeMissing = pinnedHookNode;
+        hookCheck = await verifySessionStartLive(hookPath, targetDir);
+      }
     } else {
       hookCheck = await verifySessionStartLive(hookPath, targetDir);
     }
@@ -3668,6 +4269,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   );
 
   report.version = installedVersion;
+  report.nodeCommand = configuredMcpCommand || null;
   report.toolLoading = {
     effective: effectiveToolLoading,
     saved: saved.toolLoading,
@@ -3773,6 +4375,37 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     console.log(`  - Plugin path : ${targetDir}`);
     console.log(`  - Version     : v${installedVersion}`);
     console.log(`  - Node.js     : v${nodeVer} (OK)`);
+    const installerScriptPath = path.join(targetDir, "scripts", "install.mjs");
+    const targetFlag = isNonGlobalTarget ? ` --target "${targetDir}"` : "";
+    if (configuredMcpCommand) {
+      const cmdLabel =
+        configuredMcpCommand === "node"
+          ? 'bare "node" (PATH lookup)'
+          : configuredMcpCommand;
+      console.log(`  - MCP command : ${cmdLabel}`);
+      if (configuredMcpCommand === "node" && (effective.nodePath || "auto") === "auto") {
+        if (installKind === "copied") {
+          console.log(
+            `      Hint: mcp_config.json uses bare "node"; run 'node "${installerScriptPath}" config --node-path auto${targetFlag}' so GUI hosts without shell PATH can launch agy-fast.`,
+          );
+        } else if (
+          process.platform !== "win32" &&
+          !(await isExecutableFile("/usr/bin/node")) &&
+          !(await isExecutableFile("/bin/node"))
+        ) {
+          const autoNode = resolveAutoNodeCommand().command;
+          console.log(
+            `      Note: ${installKind} install uses bare "node" (current runtime: ${autoNode}); GUI hosts without Homebrew/nvm on $PATH may fail unless using a copied install.`,
+          );
+        }
+      }
+    }
+    if (invalidEnvOverrides.nodePath) {
+      const compactBadNode = invalidEnvOverrides.nodePath.value.replace(/\s+/g, " ").slice(0, 80);
+      console.log(
+        `      Warning: AGY_FAST_NODE_PATH="${compactBadNode}" is invalid (expected: auto | node | absolute path).`,
+      );
+    }
     console.log(
       `  - ripgrep (rg): ${
         explicitRg
@@ -3813,8 +4446,6 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     console.log(
       `  - Tool loading: ${effectiveToolLoading} (${eagerToolCount}/${mcpConfigTools.length} tools eager in mcp_config.json${profileSuffix})${toolLoadingEnvTag}`,
     );
-    const installerScriptPath = path.join(targetDir, "scripts", "install.mjs");
-    const targetFlag = isNonGlobalTarget ? ` --target "${targetDir}"` : "";
     if (toolLoadingMismatch) {
       if (envOverrides.toolLoading) {
         if (installKind === "symlink" || installKind === "git-clone") {
@@ -3868,6 +4499,11 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
           : `${hookCheck.bytes > 0 ? "OK" : "EMPTY (FAILED)"} (${hookCheck.durationMs}ms, ${hookCheck.bytes} bytes)`
       }`,
     );
+    if (hookNodeMissing) {
+      console.log(
+        `      Hint: SessionStart hooks.json pins missing Node path '${hookNodeMissing}'; run 'node "${installerScriptPath}" config --node-path auto${targetFlag}' to refresh.`,
+      );
+    }
     const sc = report.spillCache;
     if (sc) {
       const spillParts = [];
@@ -4219,7 +4855,24 @@ async function runInstall(opts) {
   await assertSourceFilesPresent(resolvedSrc);
   const effectiveToolLoading = await resolveEffectiveToolLoading(opts.toolLoading);
   const effectiveToolProfile = await resolveEffectiveToolProfile(opts.toolProfile);
-  const installOpts = { ...opts, effectiveToolLoading, effectiveToolProfile };
+  const effectiveNodePath = await resolveEffectiveNodePath(opts.nodePath);
+  const prevMcpCfg = !sameDirectory && !opts.useLink
+    ? await readJsonSafe(path.join(resolvedDst, "mcp_config.json"))
+    : null;
+  const existingCommand =
+    typeof prevMcpCfg?.mcpServers?.fast?.command === "string"
+      ? prevMcpCfg.mcpServers.fast.command
+      : null;
+  const resolvedNode = resolveNodeCommandForPlugin({
+    modeOrPath: effectiveNodePath,
+    existingCommand: opts.nodePath ? null : existingCommand,
+  });
+  const installOpts = {
+    ...opts,
+    effectiveToolLoading,
+    effectiveToolProfile,
+    effectiveNodeCommand: resolvedNode.command,
+  };
 
   if (sameDirectory) {
     if (!opts.quiet) {
@@ -4286,7 +4939,9 @@ async function runInstall(opts) {
       resolvedDst,
       effectiveToolLoading,
       effectiveToolProfile,
+      resolvedNode.command,
     );
+    await applyNodeCommandToCopiedHooks(resolvedDst, resolvedNode.command);
     const { restored } = await restoreLocalRuleFiles(resolvedDst, preservedLocalRules);
     if (!opts.quiet) {
       console.log(`Installed agy-fast to ${resolvedDst}`);
@@ -4352,6 +5007,7 @@ async function runInstall(opts) {
     opts.editsFormat ||
     opts.toolLoading ||
     opts.toolProfile ||
+    opts.nodePath ||
     opts.spill !== null
   ) {
     const patch = {};
@@ -4364,6 +5020,8 @@ async function runInstall(opts) {
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.nodePath === "auto") deleteKeys.push("nodePath");
+    else if (opts.nodePath) patch.nodePath = opts.nodePath;
     if (opts.spill !== null) patch.spill = opts.spill;
     await writeUpdaterConfigFile(patch, { deleteKeys });
   }
@@ -4437,6 +5095,8 @@ async function runConfig(opts) {
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.nodePath === "auto") deleteKeys.push("nodePath");
+    else if (opts.nodePath) patch.nodePath = opts.nodePath;
     if (opts.spill !== null) patch.spill = opts.spill;
 
     if (Object.keys(patch).length > 0 || deleteKeys.length > 0) {
@@ -4452,24 +5112,43 @@ async function runConfig(opts) {
   const resolvedDst = path.resolve(opts.targetDir);
 
   let appliedToolLoadingNote = "";
-  const shouldSyncMcpConfig = Boolean(opts.toolLoading || opts.toolProfile || opts.reset);
+  const shouldSyncMcpConfig = Boolean(
+    opts.toolLoading || opts.toolProfile || opts.nodePath || opts.reset,
+  );
   if (shouldSyncMcpConfig) {
     const targetToolLoading = opts.toolLoading || effective.toolLoading;
     const targetToolProfile = opts.toolProfile || effective.toolProfile;
+    const targetNodePath = opts.nodePath || effective.nodePath || "auto";
+    const existingMcpCfg = await readJsonSafe(path.join(resolvedDst, "mcp_config.json"));
+    const existingCommand =
+      !opts.nodePath && !opts.reset && typeof existingMcpCfg?.mcpServers?.fast?.command === "string"
+        ? existingMcpCfg.mcpServers.fast.command
+        : null;
+    const resolvedNode = resolveNodeCommandForPlugin({
+      modeOrPath: targetNodePath,
+      existingCommand,
+    });
     const applyRes = await applyToolLoadingToCopiedPluginDir(
       resolvedDst,
       targetToolLoading,
       targetToolProfile,
+      resolvedNode.command,
     );
-    const prefDesc = opts.reset
-      ? prevToolProfile || targetToolProfile !== "full"
-        ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
-        : `toolLoading to '${targetToolLoading}'`
-      : opts.toolLoading && opts.toolProfile
-        ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
-        : opts.toolProfile
-          ? `toolProfile='${targetToolProfile}'`
-          : `toolLoading='${targetToolLoading}'`;
+    if (applyRes.applied) {
+      await applyNodeCommandToCopiedHooks(resolvedDst, resolvedNode.command);
+    }
+    const hasToolPrefChange = Boolean(opts.toolLoading || opts.toolProfile || opts.reset);
+    const prefDesc = hasToolPrefChange
+      ? opts.reset
+        ? prevToolProfile || targetToolProfile !== "full"
+          ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
+          : `toolLoading to '${targetToolLoading}'`
+        : opts.toolLoading && opts.toolProfile
+          ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
+          : opts.toolProfile
+            ? `toolProfile='${targetToolProfile}'`
+            : `toolLoading='${targetToolLoading}'`
+      : `nodePath='${targetNodePath}'`;
     if (applyRes.applied) {
       const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
       if (isGlobalTarget && !opts.skipAcp) {
@@ -4479,16 +5158,22 @@ async function runConfig(opts) {
             iso.pluginDir,
             targetToolLoading,
             targetToolProfile,
+            resolvedNode.command,
           );
+          await applyNodeCommandToCopiedHooks(iso.pluginDir, resolvedNode.command);
         }
       }
-      const profilePart =
-        opts.toolProfile ||
-        targetToolProfile !== "full" ||
-        (opts.reset && prevToolProfile && prevToolProfile !== "full")
-          ? ` (profile='${targetToolProfile}')`
-          : "";
-      appliedToolLoadingNote = `Applied '${targetToolLoading}' mode${profilePart} to ${path.join(resolvedDst, "mcp_config.json")} (start a new session to take effect).`;
+      if (hasToolPrefChange) {
+        const profilePart =
+          opts.toolProfile ||
+          targetToolProfile !== "full" ||
+          (opts.reset && prevToolProfile && prevToolProfile !== "full")
+            ? ` (profile='${targetToolProfile}')`
+            : "";
+        appliedToolLoadingNote = `Applied '${targetToolLoading}' mode${profilePart} to ${path.join(resolvedDst, "mcp_config.json")} (start a new session to take effect).`;
+      } else {
+        appliedToolLoadingNote = `Applied nodePath='${targetNodePath}' (${resolvedNode.command}) to ${path.join(resolvedDst, "mcp_config.json")} and hooks.json (start a new session to take effect).`;
+      }
     } else if (applyRes.reason === "symlink" || applyRes.reason === "git-clone") {
       appliedToolLoadingNote = opts.reset
         ? `Reset ${prefDesc} in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is a ${applyRes.reason}; edit manually or reinstall as a copied install).`
@@ -4543,6 +5228,7 @@ async function runConfig(opts) {
     console.log(`  - editsFormat       : ${effective.editsFormat}${envNote("editsFormat")}`);
     console.log(`  - toolLoading       : ${effective.toolLoading}${envNote("toolLoading")}`);
     console.log(`  - toolProfile       : ${effective.toolProfile}${envNote("toolProfile")}`);
+    console.log(`  - nodePath          : ${effective.nodePath || "auto"}${envNote("nodePath")}`);
     console.log(
       `  - spill             : ${effective.spill ? "on (save >8.8 KB tool outputs to private cache)" : "off"}${envNote("spill")}`,
     );
@@ -4550,6 +5236,12 @@ async function runConfig(opts) {
       const compactBadRepo = invalidEnvOverrides.repoUrl.value.replace(/\s+/g, " ").slice(0, 80);
       console.log(
         `  Warning: AGY_FAST_REPO="${compactBadRepo}" is invalid (updater checks will fail until unset or fixed).`,
+      );
+    }
+    if (invalidEnvOverrides.nodePath) {
+      const compactBadNode = invalidEnvOverrides.nodePath.value.replace(/\s+/g, " ").slice(0, 80);
+      console.log(
+        `  Warning: AGY_FAST_NODE_PATH="${compactBadNode}" is invalid (expected: auto | node | absolute path).`,
       );
     }
     if (opts.reset) {
@@ -4611,21 +5303,26 @@ async function runUpdate(opts) {
   }
 
   if (
-    opts.autoUpdate ||
-    opts.intervalHours !== null ||
-    opts.editsFormat ||
-    opts.toolLoading ||
-    opts.toolProfile ||
-    opts.spill !== null
+    !opts.checkOnly &&
+    (opts.autoUpdate ||
+      opts.intervalHours !== null ||
+      opts.editsFormat ||
+      opts.toolLoading ||
+      opts.toolProfile ||
+      opts.nodePath ||
+      opts.spill !== null)
   ) {
     const patch = {};
+    const deleteKeys = [];
     if (opts.autoUpdate) patch.autoUpdate = opts.autoUpdate;
     if (opts.intervalHours !== null) patch.checkIntervalHours = opts.intervalHours;
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.nodePath === "auto") deleteKeys.push("nodePath");
+    else if (opts.nodePath) patch.nodePath = opts.nodePath;
     if (opts.spill !== null) patch.spill = opts.spill;
-    await writeUpdaterConfigFile(patch);
+    await writeUpdaterConfigFile(patch, { deleteKeys });
   }
 
   // Prefer the updater paired with this install.mjs so new CLI flags (e.g. --skip-version)
@@ -4741,10 +5438,36 @@ async function runUpdate(opts) {
     if (opts.force) updaterArgs.push("--force");
     parsed = invokeUpdaterJson(updaterPath, updaterArgs);
   }
-  if ((opts.toolLoading || opts.toolProfile) && !opts.checkOnly) {
-    const effectiveMode = await resolveEffectiveToolLoading(opts.toolLoading);
-    const effectiveProfile = await resolveEffectiveToolProfile(opts.toolProfile);
-    await applyToolLoadingToCopiedPluginDir(resolvedDst, effectiveMode, effectiveProfile);
+  const effectiveNodePathForUpdate = await resolveEffectiveNodePath(opts.nodePath);
+  let resolvedUpdateNodeCommand = null;
+  if (!opts.checkOnly && parsed.status !== "error" && !/^skipped-/.test(String(parsed.status || ""))) {
+    const existingMcp = await readJsonSafe(path.join(resolvedDst, "mcp_config.json"));
+    const existingCommand =
+      !opts.nodePath && typeof existingMcp?.mcpServers?.fast?.command === "string"
+        ? existingMcp.mcpServers.fast.command
+        : null;
+    resolvedUpdateNodeCommand = resolveNodeCommandForPlugin({
+      modeOrPath: effectiveNodePathForUpdate,
+      existingCommand,
+    }).command;
+    const existingHooks = await readJsonSafe(path.join(resolvedDst, "hooks.json"));
+    const existingHookCmd = existingHooks?.["agy-fast-snapshot"]?.SessionStart?.[0]?.command;
+    const needsAutoNodeHeal =
+      effectiveNodePathForUpdate === "auto" &&
+      resolvedUpdateNodeCommand !== "node" &&
+      (existingMcp?.mcpServers?.fast?.command === "node" ||
+        (typeof existingHookCmd === "string" && /^node\s+/.test(existingHookCmd.trim())));
+    if (opts.toolLoading || opts.toolProfile || opts.nodePath || opts.force || needsAutoNodeHeal) {
+      const effectiveMode = await resolveEffectiveToolLoading(opts.toolLoading);
+      const effectiveProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+      await applyToolLoadingToCopiedPluginDir(
+        resolvedDst,
+        effectiveMode,
+        effectiveProfile,
+        resolvedUpdateNodeCommand,
+      );
+      await applyNodeCommandToCopiedHooks(resolvedDst, resolvedUpdateNodeCommand);
+    }
   }
 
   if (!opts.quiet) {
@@ -4816,6 +5539,9 @@ async function runUpdate(opts) {
       const linkTargetCompare = toComparePath(linkTarget);
       const effectiveToolLoading = await resolveEffectiveToolLoading(opts.toolLoading);
       const effectiveToolProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+      const effectiveNodeCommand =
+        resolvedUpdateNodeCommand ||
+        resolveNodeCommandForPlugin({ modeOrPath: effectiveNodePathForUpdate }).command;
       for (const isolated of isolatedTargets) {
         const info = await inspectIsolatedPluginDir(isolated);
         const resolvedLinkTarget =
@@ -4833,17 +5559,20 @@ async function runUpdate(opts) {
           !opts.force &&
           !opts.toolLoading &&
           !opts.toolProfile &&
+          !opts.nodePath &&
           (info.status === "ok" || info.status === "disabled") &&
           info.mode === "copied" &&
           Boolean(parsed.currentVersion) &&
           info.version === parsed.currentVersion;
         if (alreadySyncedCopy) {
           try {
-            const [primaryMcpBuf, isoMcpBuf] = await Promise.all([
+            const [primaryMcpBuf, isoMcpBuf, primaryHooksBuf, isoHooksBuf] = await Promise.all([
               fs.readFile(path.join(linkTarget, "mcp_config.json")),
               fs.readFile(path.join(isolated.pluginDir, "mcp_config.json")),
+              fs.readFile(path.join(linkTarget, "hooks.json")),
+              fs.readFile(path.join(isolated.pluginDir, "hooks.json")),
             ]);
-            alreadySyncedCopy = primaryMcpBuf.equals(isoMcpBuf);
+            alreadySyncedCopy = primaryMcpBuf.equals(isoMcpBuf) && primaryHooksBuf.equals(isoHooksBuf);
           } catch {
             alreadySyncedCopy = false;
           }
@@ -4854,6 +5583,7 @@ async function runUpdate(opts) {
             useLink: false,
             effectiveToolLoading,
             effectiveToolProfile,
+            effectiveNodeCommand,
           });
         }
       }
@@ -5045,7 +5775,13 @@ async function resolveMcpEntryPosix(opts) {
   return { posix: chosen.split(path.sep).join("/"), exists };
 }
 
-function renderMcpConfigSnippet(host, mcpEntryPosix, opts, selectedTools = null) {
+function renderMcpConfigSnippet(
+  host,
+  mcpEntryPosix,
+  opts,
+  selectedTools = null,
+  nodeCommand = "node",
+) {
   const args = [mcpEntryPosix];
   if (selectedTools !== null) {
     args.push("--tools", selectedTools.join(","));
@@ -5055,7 +5791,7 @@ function renderMcpConfigSnippet(host, mcpEntryPosix, opts, selectedTools = null)
   }
   if (host === "antigravity") {
     const serverCfg = {
-      command: "node",
+      command: nodeCommand,
       args,
     };
     if (opts.toolLoading !== "lazy") {
@@ -5078,7 +5814,7 @@ function renderMcpConfigSnippet(host, mcpEntryPosix, opts, selectedTools = null)
     {
       mcpServers: {
         "agy-fast": {
-          command: "node",
+          command: nodeCommand,
           args,
         },
       },
@@ -5280,7 +6016,12 @@ async function runMcpConfig(opts) {
     process.stdout.write(renderGenericRulesTemplate(tools, entry.posix));
     return;
   }
-  process.stdout.write(renderMcpConfigSnippet(host, entry.posix, opts, tools));
+  const snippetNodeCommand = opts.nodePath
+    ? resolveNodeCommandForPlugin({ modeOrPath: opts.nodePath }).command
+    : "node";
+  process.stdout.write(
+    renderMcpConfigSnippet(host, entry.posix, opts, tools, snippetNodeCommand),
+  );
 }
 
 let parsedJsonErrorMode = null;
@@ -5371,12 +6112,16 @@ function isDirectExecution() {
 }
 
 export {
+  extractPinnedHookNodePath,
+  extractSessionStartNodeArgs,
   getDefaultBinShimDirs,
   inspectBinShim,
   isInsideNodeModules,
   parseShimWrapper,
   renderPosixShimWrapper,
+  renderSessionStartHookCommand,
   renderWindowsCmdShim,
+  resolveNodeCommandForPlugin,
   writeFileAtomically,
 };
 
