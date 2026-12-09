@@ -565,7 +565,7 @@ export async function verifyStagedChecksums(
   return { ok: true, verifiedCount };
 }
 
-async function fetchReleaseChecksumsAsset(opts: {
+export async function fetchReleaseChecksumsAsset(opts: {
   repoUrl: string;
   tag: string;
   timeoutMs: number;
@@ -573,7 +573,7 @@ async function fetchReleaseChecksumsAsset(opts: {
 }): Promise<
   | { status: "found"; text: string }
   | { status: "missing" }
-  | { status: "error"; reason: string }
+  | { status: "error"; reason: string; fatal: boolean }
 > {
   const slug = extractGithubSlug(opts.repoUrl);
   const doFetch = opts.fetchFn ?? (typeof fetch === "function" ? fetch : undefined);
@@ -584,6 +584,7 @@ async function fetchReleaseChecksumsAsset(opts: {
     Accept: "application/vnd.github+json",
     "User-Agent": "agy-fast-updater",
   };
+  let assetDiscovered = false;
   try {
     const relRes = await doFetch(
       `https://api.github.com/repos/${slug}/releases/tags/${encodeURIComponent(opts.tag)}`,
@@ -599,6 +600,7 @@ async function fetchReleaseChecksumsAsset(opts: {
       return {
         status: "error",
         reason: `GitHub release asset lookup returned HTTP ${relRes.status} for ${opts.tag}`,
+        fatal: false,
       };
     }
     const relJson = (await relRes.json()) as {
@@ -611,11 +613,12 @@ async function fetchReleaseChecksumsAsset(opts: {
     if (!sumAsset || typeof sumAsset.browser_download_url !== "string") {
       return { status: "missing" };
     }
+    assetDiscovered = true;
     let parsedUrl: URL;
     try {
       parsedUrl = new URL(sumAsset.browser_download_url);
     } catch {
-      return { status: "error", reason: "Invalid SHA256SUMS.txt asset URL" };
+      return { status: "error", reason: "Invalid SHA256SUMS.txt asset URL", fatal: true };
     }
     if (
       parsedUrl.protocol !== "https:" ||
@@ -624,10 +627,11 @@ async function fetchReleaseChecksumsAsset(opts: {
       return {
         status: "error",
         reason: `Refusing to download SHA256SUMS.txt from untrusted host: ${parsedUrl.hostname}`,
+        fatal: true,
       };
     }
     if (typeof sumAsset.size === "number" && sumAsset.size > MAX_CHECKSUMS_BYTES) {
-      return { status: "error", reason: "SHA256SUMS.txt exceeds maximum allowed size" };
+      return { status: "error", reason: "SHA256SUMS.txt exceeds maximum allowed size", fatal: true };
     }
     const dlRes = await doFetch(parsedUrl.toString(), {
       headers: { "User-Agent": "agy-fast-updater" },
@@ -637,23 +641,28 @@ async function fetchReleaseChecksumsAsset(opts: {
       return {
         status: "error",
         reason: `Downloading SHA256SUMS.txt failed with HTTP ${dlRes.status}`,
+        fatal: true,
       };
     }
     const text = await dlRes.text();
     if (Buffer.byteLength(text, "utf8") > MAX_CHECKSUMS_BYTES) {
-      return { status: "error", reason: "Downloaded SHA256SUMS.txt exceeds maximum allowed size" };
+      return { status: "error", reason: "Downloaded SHA256SUMS.txt exceeds maximum allowed size", fatal: true };
     }
     return { status: "found", text };
   } catch (err) {
     return {
       status: "error",
       reason: err instanceof Error ? err.message : String(err),
+      fatal: assetDiscovered,
     };
   }
 }
 
-export function parseAutoUpdateMode(raw: string | undefined): AutoUpdateMode | null {
-  if (!raw) return null;
+export function parseAutoUpdateMode(raw: unknown): AutoUpdateMode | null {
+  if (typeof raw === "boolean") {
+    return raw ? "auto" : "off";
+  }
+  if (typeof raw !== "string") return null;
   const norm = raw.trim().toLowerCase();
   if (norm === "auto" || norm === "on" || norm === "1" || norm === "true") {
     return "auto";
@@ -667,8 +676,8 @@ export function parseAutoUpdateMode(raw: string | undefined): AutoUpdateMode | n
   return null;
 }
 
-export function parseUpdateChannel(raw: string | undefined): UpdateChannel | null {
-  if (!raw) return null;
+export function parseUpdateChannel(raw: unknown): UpdateChannel | null {
+  if (typeof raw !== "string") return null;
   const norm = raw.trim().toLowerCase();
   if (norm === "release" || norm === "stable") return "release";
   if (norm === "main" || norm === "nightly" || norm === "edge") return "main";
@@ -678,7 +687,7 @@ export function parseUpdateChannel(raw: string | undefined): UpdateChannel | nul
 async function readJsonFile<T>(filePath: string): Promise<T | null> {
   try {
     const raw = await fs.readFile(filePath, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, "")) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as T;
     }
@@ -858,7 +867,9 @@ export async function resolveUpdaterSettings(
   const rawHours =
     Number.isFinite(envHours) && envHours >= 0.01
       ? envHours
-      : typeof cfg.checkIntervalHours === "number" && cfg.checkIntervalHours >= 0.01
+      : typeof cfg.checkIntervalHours === "number" &&
+          Number.isFinite(cfg.checkIntervalHours) &&
+          cfg.checkIntervalHours >= 0.01
         ? cfg.checkIntervalHours
         : DEFAULT_CHECK_INTERVAL_HOURS;
   const checkIntervalHours = Math.max(0.01, Math.min(24 * 30, rawHours));
@@ -875,8 +886,8 @@ export async function resolveUpdaterSettings(
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
   const toolProfile: ToolProfile = envToolProfile ?? cfgToolProfile ?? "full";
 
-  const repoUrl =
-    env.AGY_FAST_REPO?.trim() || cfg.repoUrl?.trim() || DEFAULT_REPO_URL;
+  const cfgRepoUrl = typeof cfg.repoUrl === "string" ? cfg.repoUrl.trim() : "";
+  const repoUrl = env.AGY_FAST_REPO?.trim() || cfgRepoUrl || DEFAULT_REPO_URL;
 
   return {
     mode,
@@ -1847,11 +1858,15 @@ export async function runPluginUpdate(
         });
         if (assetRes.status === "found") {
           checksumsText = assetRes.text;
+        } else if (assetRes.status === "error" && (assetRes.fatal || requireChecksums)) {
+          throw new Error(
+            requireChecksums
+              ? `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1): ${assetRes.reason}`
+              : `Security check failed: ${assetRes.reason}`,
+          );
         } else if (requireChecksums) {
           throw new Error(
-            assetRes.status === "error"
-              ? `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1): ${assetRes.reason}`
-              : `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1), but release '${remote.ref}' has no SHA256SUMS.txt asset.`,
+            `SHA256SUMS.txt verification required (AGY_FAST_REQUIRE_CHECKSUMS=1), but release '${remote.ref}' has no SHA256SUMS.txt asset.`,
           );
         }
       } else if (requireChecksums) {
