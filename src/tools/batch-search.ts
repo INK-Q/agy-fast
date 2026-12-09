@@ -51,6 +51,7 @@ export interface SearchQuery {
   type: SearchQueryType;
   pattern: string;
   path?: string;
+  cwd?: string;
   glob?: string;
   fileType?: string;
   multiline?: boolean;
@@ -3178,12 +3179,31 @@ async function executeSingleQuery(
   useRg: boolean,
   budget: QueryBudgetContext,
 ): Promise<ExecutedQuerySection> {
-  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${query.path ? ` (in ${query.path})` : ""}`;
+  const pathStr = typeof query.path === "string" && query.path.trim() ? query.path.trim() : "";
+  const cwdStr = typeof query.cwd === "string" && query.cwd.trim() ? query.cwd.trim() : "";
+  const effectivePath = pathStr || cwdStr || undefined;
+  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${effectivePath ? ` (in ${effectivePath})` : ""}`;
   try {
     if (!query.pattern || typeof query.pattern !== "string") {
       throw new Error(
         withValidationExample(
           "Query 'pattern' must be a non-empty string",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.path !== undefined && query.path !== null && typeof query.path !== "string") {
+      throw new Error(
+        withValidationExample(
+          "Query 'path' must be a string path",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.cwd !== undefined && query.cwd !== null && typeof query.cwd !== "string") {
+      throw new Error(
+        withValidationExample(
+          "Query 'cwd' must be a string path",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
@@ -3220,12 +3240,12 @@ async function executeSingleQuery(
         ),
       );
     }
-    const searchRoot = query.path ? resolvePath(query.path, baseCwd) : baseCwd;
+    const searchRoot = effectivePath ? resolvePath(effectivePath, baseCwd) : baseCwd;
     let targetStat;
     try {
       targetStat = await fs.stat(searchRoot);
     } catch {
-      throw new Error(`Path does not exist: ${query.path || baseCwd}`);
+      throw new Error(`Path does not exist: ${effectivePath || baseCwd}`);
     }
 
     if (query.type === "git") {
