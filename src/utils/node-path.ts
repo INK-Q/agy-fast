@@ -215,11 +215,25 @@ function getPathEntries(
 
 export function defaultProbeNodeMajor(binPath: string): number | null {
   try {
-    const res = spawnSync(binPath, ["-p", "process.versions.node"], {
-      encoding: "utf8",
+    const args = ["-p", "process.versions.node"];
+    const baseOpts = {
+      encoding: "utf8" as const,
       timeout: 3000,
       windowsHide: true,
-    });
+    };
+    const res =
+      process.platform === "win32" && /\.(?:cmd|bat)$/i.test(binPath)
+        ? spawnSync(
+            "cmd.exe",
+            [
+              "/d",
+              "/s",
+              "/c",
+              `"${[binPath, ...args].map((s) => `"${String(s).replace(/"/g, '""')}"`).join(" ")}"`,
+            ],
+            { ...baseOpts, windowsVerbatimArguments: true },
+          )
+        : spawnSync(binPath, args, baseOpts);
     if (res.error || res.status !== 0) return null;
     const match = /^v?(\d+)\.\d+\.\d+/.exec((res.stdout || "").trim());
     if (!match) return null;

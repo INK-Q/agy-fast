@@ -534,7 +534,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel search: text, regex, symbol (def-first), related (imports/tests/co-change), fuzzy, glob (*/{a,b}, no |), read-only git. enclosing=true expands fn/class. Absolute cwd if no roots/list. path rel/abs; glob/fileType; skips lockfiles, *.min.*, *.map; multiline spans lines. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B max); glob sortBy=path.",
+        "Parallel search. type: text|regex|symbol|related|fuzzy|glob(*/{a,b}, no |)|git(read-only). outputMode (not type): content|files_with_matches|count. Per-query dir: path (alias cwd); abs cwd if no roots/list. symbol=def-first; related=imports/tests; enclosing expands fn/class; skips lockfiles, *.min.*, *.map. Defaults: outputMode=content, contextLines=0(<=20), maxResults=40, maxChars=8500 (8800B).",
       inputSchema: {
         type: "object",
         properties: {
@@ -552,6 +552,7 @@ export function createAgyFastServer(
                 },
                 pattern: { type: "string" },
                 path: { type: "string" },
+                cwd: { type: "string" },
                 glob: { type: "string" },
                 multiline: { type: "boolean" },
                 outputMode: {
@@ -561,7 +562,7 @@ export function createAgyFastServer(
                 fileType: { type: "string" },
                 sortBy: { type: "string", enum: ["path", "mtime"] },
                 caseSensitive: { type: "boolean" },
-                contextLines: { type: "integer", minimum: 0, maximum: 20 },
+                contextLines: { type: "integer", minimum: 0 },
                 maxResults: { type: "integer", minimum: 1, maximum: 200 },
                 enclosing: { type: "boolean" },
               },
@@ -685,7 +686,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "run_checks",
       description:
-        `Batch >=2 independent non-interactive shell commands concurrently (for 1 command or stdout inspection, use run_command). Defaults CI=1 when unset (override with empty CI=). outputMode defaults to 'compact' (1-line pass summary + failures); use 'full' ONLY to inspect passing (exit-0) warnings. concurrency default 4; failFast aborts remaining cmds on first failure. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; unstarted cmds marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+        `Batch >=2 independent tests, builds, lints, or pass/fail checks concurrently (for 1 command or stdout inspection, use run_command; use parallel run_command for full-stdout CLI queries). Defaults CI=1 (override with empty CI=). outputMode='compact' default (1-line pass summary + failures); use 'full' ONLY to inspect passing (exit-0) warnings. concurrency=4; failFast aborts remaining cmds on first fail. timeoutSec=60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops at 180s; unstarted marked not run). Abs cwd if no roots/list; command.cwd overrides; name is label. maxChars 8000; 8800B.`,
       inputSchema: {
         type: "object",
         properties: {

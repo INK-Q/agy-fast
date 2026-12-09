@@ -3486,10 +3486,11 @@ function isWindowsBatchShimCommand(rawCommand, options) {
   }
   return WINDOWS_BATCH_SHIMS.has(base);
 }
-function parseDirectMultilineCommand(command, options) {
+function tokenizeDirectWindowsCommand(command, options) {
   const trimmed = command.trim();
   if (!trimmed) return null;
   const tokens = [];
+  const tokenHadSingleQuote = [];
   let i = 0;
   while (i < trimmed.length) {
     while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "	")) i++;
@@ -3497,14 +3498,22 @@ function parseDirectMultilineCommand(command, options) {
     if (trimmed[i] === "\r" || trimmed[i] === "\n") return null;
     let tok = "";
     let quote = null;
+    let hadSingleQuote = false;
+    let doubleSpan = "";
     while (i < trimmed.length) {
       const ch = trimmed[i];
       if (quote === null) {
         if (ch === " " || ch === "	") break;
         if (ch === "\r" || ch === "\n") return null;
         if (DIRECT_FORBIDDEN_UNQUOTED_RE.test(ch)) return null;
+        if (options?.rejectUnquotedCaret && ch === "^") return null;
         if (ch === '"' || ch === "'") {
           quote = ch;
+          if (ch === "'") {
+            hadSingleQuote = true;
+          } else {
+            doubleSpan = "";
+          }
           i++;
           continue;
         }
@@ -3526,29 +3535,42 @@ function parseDirectMultilineCommand(command, options) {
         let bs = 0;
         while (i + bs < trimmed.length && trimmed[i + bs] === "\\") bs++;
         if (trimmed[i + bs] === '"') {
-          tok += "\\".repeat(Math.floor(bs / 2));
+          const slashes2 = "\\".repeat(Math.floor(bs / 2));
+          tok += slashes2;
+          doubleSpan += slashes2;
           if (bs % 2 === 1) {
             tok += '"';
+            doubleSpan += '"';
           } else {
+            if (options?.rejectDoubleQuotedEnvVar && WINDOWS_CMD_ENV_VAR_RE.test(doubleSpan)) {
+              return null;
+            }
             quote = null;
           }
           i += bs + 1;
           continue;
         }
-        tok += "\\".repeat(bs);
+        const slashes = "\\".repeat(bs);
+        tok += slashes;
+        doubleSpan += slashes;
         i += bs;
         continue;
       }
       if (ch === '"') {
+        if (options?.rejectDoubleQuotedEnvVar && WINDOWS_CMD_ENV_VAR_RE.test(doubleSpan)) {
+          return null;
+        }
         quote = null;
         i++;
         continue;
       }
       tok += ch;
+      doubleSpan += ch;
       i++;
     }
     if (quote !== null) return null;
     tokens.push(tok);
+    tokenHadSingleQuote.push(hadSingleQuote);
   }
   if (tokens.length === 0) return null;
   const bin = tokens[0];
@@ -3558,7 +3580,56 @@ function parseDirectMultilineCommand(command, options) {
   if (WINDOWS_CMD_BUILTINS.has(base) || isWindowsBatchShimCommand(bin, options)) {
     return null;
   }
-  return { bin, args: tokens.slice(1) };
+  return {
+    bin,
+    args: tokens.slice(1),
+    argHadSingleQuote: tokenHadSingleQuote.slice(1)
+  };
+}
+function parseDirectMultilineCommand(command, options) {
+  const parsed = tokenizeDirectWindowsCommand(command, options);
+  return parsed ? { bin: parsed.bin, args: parsed.args } : null;
+}
+var DIRECT_INLINE_PYTHON_BIN_RE = /^(?:python(?:\d+(?:\.\d+)?)?|py)$/;
+function parseDirectWindowsInlineScriptCommand(command, options) {
+  const trimmed = command.trim();
+  if (!trimmed || hasEmbeddedNewline(trimmed) || !trimmed.includes("'")) {
+    return null;
+  }
+  const parsed = tokenizeDirectWindowsCommand(trimmed, {
+    ...options,
+    rejectUnquotedCaret: true,
+    rejectDoubleQuotedEnvVar: true
+  });
+  if (!parsed) return null;
+  const base = path3.win32.basename(parsed.bin).toLowerCase().replace(/\.exe$/, "");
+  const { args, argHadSingleQuote } = parsed;
+  if (DIRECT_INLINE_PYTHON_BIN_RE.test(base)) {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--") break;
+      if (arg === "-c") {
+        return i + 1 < args.length && argHadSingleQuote[i + 1] ? { bin: parsed.bin, args } : null;
+      }
+      if (arg.startsWith("-c") && arg.length > 2) {
+        return argHadSingleQuote[i] ? { bin: parsed.bin, args } : null;
+      }
+    }
+    return null;
+  }
+  if (base === "node") {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--") break;
+      if (arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print") {
+        return i + 1 < args.length && argHadSingleQuote[i + 1] ? { bin: parsed.bin, args } : null;
+      }
+      if (/^--(?:eval|print)=/.test(arg)) {
+        return argHadSingleQuote[i] ? { bin: parsed.bin, args } : null;
+      }
+    }
+  }
+  return null;
 }
 function escapeBatchStrayPercents(segment, callMode = "none") {
   const strayReplacement = callMode === "none" ? "%%" : "%%%%";
@@ -4113,6 +4184,10 @@ function planWindowsShellRoute(command, options) {
     }
     return { kind: "cmd-multiline-batch", command: effectiveCommand };
   }
+  const directSingle = parseDirectWindowsInlineScriptCommand(effectiveCommand, options);
+  if (directSingle) {
+    return { kind: "direct-single", bin: directSingle.bin, args: directSingle.args };
+  }
   return { kind: "cmd-single", command: effectiveCommand };
 }
 async function runShellCommandAsync(command, options) {
@@ -4216,6 +4291,7 @@ async function runShellCommandAsync(command, options) {
         }
         return spawnAndCollect(route.command, [], true, effectiveOptions);
       }
+      case "direct-single":
       case "direct-multiline":
         return spawnAndCollect(route.bin, route.args, false, effectiveOptions);
       case "cmd-multiline-batch":
@@ -4607,6 +4683,49 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
   });
 }
 var WATCH_MODE_TIMEOUT_HINT = "Hint: command looks like a watch/dev-server process; pass --run or a non-watch command.";
+var WINDOWS_CMD_SINGLE_QUOTE_HINT = "Hint: cmd.exe treats single quotes (') as literal characters, so unescaped <, >, |, &, or {} inside '...' can fail; use double quotes, PowerShell syntax, or a temporary script file.";
+function detectWindowsCmdSingleQuoteHint(command, exitCode, platform = process.platform, options) {
+  if (platform !== "win32" || exitCode === null || exitCode === 0) {
+    return null;
+  }
+  const route = planWindowsShellRoute(command, options);
+  if (route.kind !== "cmd-single" && route.kind !== "cmd-multiline-batch") {
+    return null;
+  }
+  let inDouble = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < command.length && (command[i + 1] === "\\" || command[i + 1] === '"')) {
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        if (command[i + 1] === '"') i++;
+        else inDouble = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "'") {
+      const prev = i > 0 ? command[i - 1] : "";
+      if (i === 0 || /[\s=;|&({,]/.test(prev)) {
+        const closeIdx = command.indexOf("'", i + 1);
+        if (closeIdx !== -1) {
+          const span = command.slice(i + 1, closeIdx);
+          if (/[<>{}|&]/.test(span)) {
+            return WINDOWS_CMD_SINGLE_QUOTE_HINT;
+          }
+          i = closeIdx;
+        }
+      }
+    }
+  }
+  return null;
+}
 var UNQUOTED_ESCAPABLE_CHARS = /* @__PURE__ */ new Set([
   " ",
   "	",
@@ -7780,10 +7899,11 @@ ${summaryLines.join("\n")}`;
     const timeoutMs = (Number.isFinite(rawTimeoutSec) ? Math.max(1, Math.min(MCP_CALL_BUDGET_SEC, Math.trunc(rawTimeoutSec))) : 60) * 1e3;
     const rawMaxVerifyChars = Number(input.maxVerifyChars ?? 4e3);
     const maxVerifyChars = Number.isFinite(rawMaxVerifyChars) ? Math.max(300, Math.min(7500, Math.trunc(rawMaxVerifyChars))) : 4e3;
+    const verifyEnv = buildNonInteractiveCheckEnv();
     const res = await runShellCommandAsync(verifySpec.command, {
       cwd: verifyCwd,
       timeoutMs,
-      env: buildNonInteractiveCheckEnv()
+      env: verifyEnv
     });
     const status = res.timedOut ? "TIMEOUT" : res.error ? "ERROR" : res.exitCode === 0 ? "PASS" : `FAIL (${formatExitFailureLabel(res.exitCode, res.signal)})`;
     const verifyPrefix = `
@@ -7799,8 +7919,13 @@ Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:
       error: res.error
     });
     const watchHint = res.timedOut ? detectWatchModeHint(verifySpec.command) : null;
-    const preparedVerify = watchHint ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}
-${watchHint}` } : rawPreparedVerify;
+    const sqHint = !res.error && !res.timedOut && res.exitCode !== 0 ? detectWindowsCmdSingleQuoteHint(verifySpec.command, res.exitCode, process.platform, {
+      cwd: verifyCwd,
+      env: verifyEnv
+    }) : null;
+    const hints = [watchHint, sqHint].filter(Boolean);
+    const preparedVerify = hints.length > 0 ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}
+${hints.join("\n")}` } : rawPreparedVerify;
     const verifyScopedHeader = status === "PASS" ? header : `${header} [VERIFY ${status} \u2014 fix before proceeding]`;
     const verifyAppliedFull = `${verifyScopedHeader}
 ${summaryLines.join("\n")}`;
@@ -8136,7 +8261,40 @@ var bLen = (s) => Buffer.byteLength(s, "utf8");
 var escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 var buildSymbolRegexPattern = (sym) => `${/^[A-Za-z0-9_]/.test(sym) ? "\\b" : ""}${escapeRegExp(sym)}${/[A-Za-z0-9_]$/.test(sym) ? "\\b" : ""}`;
 var isTestFilePath = (rel) => TEST_PATH_RE.test(rel);
-var isCommentLine = (t) => t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") || t.startsWith("#");
+var C_PREPROCESSOR_LINE_RE = /^#\s*(?:include|include_next|define|undef|if|ifdef|ifndef|elif|else|endif|pragma|error|warning|line)\b/;
+var PREPROCESSOR_EXTS = /* @__PURE__ */ new Set([
+  ".c",
+  ".cc",
+  ".cpp",
+  ".cxx",
+  ".c++",
+  ".h",
+  ".hh",
+  ".hpp",
+  ".hxx",
+  ".h++",
+  ".m",
+  ".mm",
+  ".inl",
+  ".ipp",
+  ".tpp",
+  ".cs",
+  ".cu",
+  ".cuh",
+  ".swift",
+  ".glsl",
+  ".hlsl",
+  ".metal",
+  ".vert",
+  ".frag"
+]);
+var isCommentLine = (t, relPath) => {
+  if (t.startsWith("//") || t.startsWith("/*") || t.startsWith("*")) return true;
+  if (!t.startsWith("#")) return false;
+  if (!C_PREPROCESSOR_LINE_RE.test(t)) return true;
+  if (!relPath) return false;
+  return !PREPROCESSOR_EXTS.has(path6.posix.extname(relPath.replace(/\\/g, "/")).toLowerCase());
+};
 async function runWithConcurrency(items, concurrency, worker) {
   if (items.length === 0) return;
   let nextIdx = 0;
@@ -8156,6 +8314,7 @@ function createSymbolClassifier(symbol, caseSensitive = true) {
   const mod = "(?:public|private|protected|internal|static|final|abstract|sealed|partial|readonly|virtual|override|async|synchronized|inline|constexpr|explicit|extern|friend|get|set)";
   const impExpRe = new RegExp(`^(?:import\\b|export\\s+(?:type\\s+)?\\{|export\\s+\\*|export\\s+default\\s+${s}(?![A-Za-z0-9_$])|from\\s+\\S+\\s+import\\b|(?:pub(?:\\([^)]*\\))?\\s+)?use\\s+|(?:module\\.)?exports(?:\\.[A-Za-z0-9_$]+)?\\s*=)|\\brequire\\s*\\(`, fl);
   const defRes = [
+    `^#\\s*define\\s+${s}(?=\\s|$|\\()`,
     `^(?:export\\s+(?:default\\s+)?)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:function\\s*\\*?|class|interface|type|(?:const\\s+)?enum|namespace)\\s+${s}(?=\\s|[<(={:;]|$)`,
     `^(?:export\\s+)?(?:declare\\s+)?(?:const|let|var)\\s+${s}\\s*(?::[^=]+)?=(?!=)`,
     `^(?:${mod}\\s+)+\\*?${s}\\s*(?:<[^>]*>)?\\s*\\(`,
@@ -8170,7 +8329,7 @@ function createSymbolClassifier(symbol, caseSensitive = true) {
   const isCtrl = CTRL_KW_RE.test(symbol);
   return (rel, line) => {
     const t = line.trim();
-    if (!t || isCommentLine(t) || isTestFilePath(rel)) return "tests/comments";
+    if (!t || isCommentLine(t, rel) || isTestFilePath(rel)) return "tests/comments";
     if (impExpRe.test(t)) return "exports/imports";
     if (defRes.some((re) => re.test(t)) || !isCtrl && bareMethodRe.test(t)) return "definitions";
     if (C_EXTS.has(path6.posix.extname(rel).toLowerCase()) && !STMT_KW_RE.test(t) && cMethodRe.test(t)) return "definitions";
@@ -8743,7 +8902,7 @@ async function findReverseImporters(targetAbs, relTarget, cwd, searchRoot, searc
     for (const line of fm.lines) {
       if (!line.isMatch) continue;
       const t = line.text.trim();
-      if (!t || isCommentLine(t) || !IMPORT_LINE_RE.test(t)) continue;
+      if (!t || isCommentLine(t, fm.file) || !IMPORT_LINE_RE.test(t)) continue;
       const relSpecs = [...t.matchAll(/['"](\.[^'"]+)['"]/g)].map((m) => m[1]);
       if (relSpecs.length) {
         for (const sp of relSpecs) if (await resolveLocalImport(sp, fromDir, cwd) === targetAbs) {
@@ -18223,12 +18382,31 @@ function wrapCustomFitWithPermNote(customFit, permNote) {
   };
 }
 async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
-  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${query.path ? ` (in ${query.path})` : ""}`;
+  const pathStr = typeof query.path === "string" && query.path.trim() ? query.path.trim() : "";
+  const cwdStr = typeof query.cwd === "string" && query.cwd.trim() ? query.cwd.trim() : "";
+  const effectivePath = pathStr || cwdStr || void 0;
+  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${effectivePath ? ` (in ${effectivePath})` : ""}`;
   try {
     if (!query.pattern || typeof query.pattern !== "string") {
       throw new Error(
         withValidationExample(
           "Query 'pattern' must be a non-empty string",
+          TOOL_VALIDATION_EXAMPLES.batch_search
+        )
+      );
+    }
+    if (query.path !== void 0 && query.path !== null && typeof query.path !== "string") {
+      throw new Error(
+        withValidationExample(
+          "Query 'path' must be a string path",
+          TOOL_VALIDATION_EXAMPLES.batch_search
+        )
+      );
+    }
+    if (query.cwd !== void 0 && query.cwd !== null && typeof query.cwd !== "string") {
+      throw new Error(
+        withValidationExample(
+          "Query 'cwd' must be a string path",
           TOOL_VALIDATION_EXAMPLES.batch_search
         )
       );
@@ -18265,12 +18443,12 @@ async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
         )
       );
     }
-    const searchRoot = query.path ? resolvePath(query.path, baseCwd) : baseCwd;
+    const searchRoot = effectivePath ? resolvePath(effectivePath, baseCwd) : baseCwd;
     let targetStat;
     try {
       targetStat = await fs7.stat(searchRoot);
     } catch {
-      throw new Error(`Path does not exist: ${query.path || baseCwd}`);
+      throw new Error(`Path does not exist: ${effectivePath || baseCwd}`);
     }
     if (query.type === "git") {
       const gitCwd = targetStat.isFile() ? path9.dirname(searchRoot) : searchRoot;
@@ -20206,8 +20384,13 @@ $ ${echoCmd}
     ].filter(Boolean).join("\n");
     const baseBody = result.error ? `spawn error: ${result.error}` : combined || "(no output)";
     const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
-    const rawBody = watchHint ? `${baseBody}
-${watchHint}` : baseBody;
+    const sqHint = !result.error && !result.timedOut && !passed ? detectWindowsCmdSingleQuoteHint(spec.command, result.exitCode, process.platform, {
+      cwd: spec.cwd,
+      env: checkEnv
+    }) : null;
+    const hints = [watchHint, sqHint].filter(Boolean);
+    const rawBody = hints.length > 0 ? `${baseBody}
+${hints.join("\n")}` : baseBody;
     const fullBlock = `${fullPrefix}${rawBody}`;
     return {
       notRun: false,
@@ -20303,8 +20486,13 @@ $ ${echoCmd}
         error: result.error
       });
       const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
-      const prepared = watchHint ? { ...rawPrepared, bodyText: `${rawPrepared.bodyText}
-${watchHint}` } : rawPrepared;
+      const sqHint = !result.error && !result.timedOut && !passed ? detectWindowsCmdSingleQuoteHint(spec.command, result.exitCode, process.platform, {
+        cwd: spec.cwd,
+        env: checkEnv
+      }) : null;
+      const hints = [watchHint, sqHint].filter(Boolean);
+      const prepared = hints.length > 0 ? { ...rawPrepared, bodyText: `${rawPrepared.bodyText}
+${hints.join("\n")}` } : rawPrepared;
       const pass1Ceiling = Math.max(maxChars, prepared.bodyText.length + 256);
       const pass1Meta = renderPreparedCompactCommandOutput(prepared, pass1Ceiling);
       compactFailPrepared.push({
@@ -22887,9 +23075,14 @@ function inferCwdFromAllAbsoluteToolArgs(toolName, args, platform = process.plat
       if (qObj.path !== void 0 && qObj.path !== null && typeof qObj.path !== "string") {
         return null;
       }
-      const hasExplicitPath = typeof qObj.path === "string" && qObj.path.trim().length > 0;
-      if (hasExplicitPath) {
-        if (!pushTarget(absTargets, qObj.path)) return null;
+      if (qObj.cwd !== void 0 && qObj.cwd !== null && typeof qObj.cwd !== "string") {
+        return null;
+      }
+      const pathStr = typeof qObj.path === "string" ? qObj.path.trim() : "";
+      const cwdStr = typeof qObj.cwd === "string" ? qObj.cwd.trim() : "";
+      const effectivePath = pathStr || cwdStr;
+      if (effectivePath) {
+        if (!pushTarget(absTargets, effectivePath)) return null;
       } else if (qObj.type === "related") {
         if (!pushTarget(relatedRootTargets, qObj.pattern)) return null;
       } else {
@@ -23625,7 +23818,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "batch_search",
-        description: "Parallel search: text, regex, symbol (def-first), related (imports/tests/co-change), fuzzy, glob (*/{a,b}, no |), read-only git. enclosing=true expands fn/class. Absolute cwd if no roots/list. path rel/abs; glob/fileType; skips lockfiles, *.min.*, *.map; multiline spans lines. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B max); glob sortBy=path.",
+        description: "Parallel search. type: text|regex|symbol|related|fuzzy|glob(*/{a,b}, no |)|git(read-only). outputMode (not type): content|files_with_matches|count. Per-query dir: path (alias cwd); abs cwd if no roots/list. symbol=def-first; related=imports/tests; enclosing expands fn/class; skips lockfiles, *.min.*, *.map. Defaults: outputMode=content, contextLines=0(<=20), maxResults=40, maxChars=8500 (8800B).",
         inputSchema: {
           type: "object",
           properties: {
@@ -23643,6 +23836,7 @@ function createAgyFastServer(options = {}) {
                   },
                   pattern: { type: "string" },
                   path: { type: "string" },
+                  cwd: { type: "string" },
                   glob: { type: "string" },
                   multiline: { type: "boolean" },
                   outputMode: {
@@ -23652,7 +23846,7 @@ function createAgyFastServer(options = {}) {
                   fileType: { type: "string" },
                   sortBy: { type: "string", enum: ["path", "mtime"] },
                   caseSensitive: { type: "boolean" },
-                  contextLines: { type: "integer", minimum: 0, maximum: 20 },
+                  contextLines: { type: "integer", minimum: 0 },
                   maxResults: { type: "integer", minimum: 1, maximum: 200 },
                   enclosing: { type: "boolean" }
                 },
@@ -23769,7 +23963,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "run_checks",
-        description: `Batch >=2 independent non-interactive shell commands concurrently (for 1 command or stdout inspection, use run_command). Defaults CI=1 when unset (override with empty CI=). outputMode defaults to 'compact' (1-line pass summary + failures); use 'full' ONLY to inspect passing (exit-0) warnings. concurrency default 4; failFast aborts remaining cmds on first failure. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; unstarted cmds marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+        description: `Batch >=2 independent tests, builds, lints, or pass/fail checks concurrently (for 1 command or stdout inspection, use run_command; use parallel run_command for full-stdout CLI queries). Defaults CI=1 (override with empty CI=). outputMode='compact' default (1-line pass summary + failures); use 'full' ONLY to inspect passing (exit-0) warnings. concurrency=4; failFast aborts remaining cmds on first fail. timeoutSec=60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops at 180s; unstarted marked not run). Abs cwd if no roots/list; command.cwd overrides; name is label. maxChars 8000; 8800B.`,
         inputSchema: {
           type: "object",
           properties: {

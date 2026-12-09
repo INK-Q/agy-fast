@@ -7,6 +7,7 @@ import { decodeStringifiedCommandSpec, runChecks } from "../src/tools/run-checks
 import { hydrateErrorContext } from "../src/utils/error-hydrate.js";
 import {
   WATCH_MODE_TIMEOUT_HINT,
+  WINDOWS_CMD_SINGLE_QUOTE_HINT,
   buildEnrichedPath,
   buildNonInteractiveCheckEnv,
   buildPowerShellUtf8Command,
@@ -14,6 +15,7 @@ import {
   buildWindowsCmdBatchScript,
   decodeProcessOutput,
   detectWatchModeHint,
+  detectWindowsCmdSingleQuoteHint,
   encodePowerShellCommand,
   execBinaryAsync,
   extractExplicitWindowsPowerShellInvocation,
@@ -26,6 +28,7 @@ import {
   mergeWindowsPowerShellFlags,
   needsPowerShellOnWindows,
   parseDirectMultilineCommand,
+  parseDirectWindowsInlineScriptCommand,
   parseExplicitMultilinePowerShell,
   parseWindowsCodePage,
   planWindowsShellRoute,
@@ -4545,6 +4548,89 @@ describe("run_checks", () => {
       assert.equal(normalRes.isError, false);
       assert.match(normalRes.text, /TIMEOUT/);
       assert.ok(!normalRes.text.includes(WATCH_MODE_TIMEOUT_HINT));
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("direct-execs single-quoted python/node inline scripts and hints cmd.exe single-quote failures on Windows (#183)", async () => {
+    // 1. Standalone single-line single-quoted python/node inline scripts bypass cmd.exe
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("python -c 'print({\"a\": 1})'"),
+      { bin: "python", args: ["-c", 'print({"a": 1})'] },
+    );
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("python3.12 -u -c 'print(1 < 2)'"),
+      { bin: "python3.12", args: ["-u", "-c", "print(1 < 2)"] },
+    );
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("py -3 -c 'print(\"%s\" % 42)'"),
+      { bin: "py", args: ["-3", "-c", 'print("%s" % 42)'] },
+    );
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("node -e 'const o = { a: 1 }; console.log(o.a < 2)'"),
+      { bin: "node", args: ["-e", "const o = { a: 1 }; console.log(o.a < 2)"] },
+    );
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("node --eval='console.log(1)'"),
+      { bin: "node", args: ["--eval=console.log(1)"] },
+    );
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("node -p '1 < 2'"),
+      { bin: "node", args: ["-p", "1 < 2"] },
+    );
+    assert.equal(planWindowsShellRoute("python -c 'print(1 < 2)'").kind, "direct-single");
+
+    // 2. Rejects outer shell operators, %ENV% in double quotes, non-single-quoted inline scripts, and .cmd shims
+    assert.equal(parseDirectWindowsInlineScriptCommand("python -c 'print(1)' && echo ok"), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand("python -c 'print(1)' | findstr 1"), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand("python -c 'print(1)' > out.txt"), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand("python -c ^'print(1)^'"), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand('node "%PATH%" -e \'console.log(1)\''), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand('python -c "print(1)"'), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand("python script.py 'arg'"), null);
+
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-inline-sq-"));
+    try {
+      const shimDir = path.join(tmp, "bin");
+      await fs.mkdir(shimDir, { recursive: true });
+      await fs.writeFile(path.join(shimDir, "python.cmd"), "@echo off\r\n", "utf8");
+      const shimOpts = { cwd: tmp, env: { PATH: shimDir }, platform: "win32" as const };
+      assert.equal(parseDirectWindowsInlineScriptCommand("python -c 'print(1)'", shimOpts), null);
+      assert.equal(planWindowsShellRoute("python -c 'print(1)'", shimOpts).kind, "cmd-single");
+
+      // 3. detectWindowsCmdSingleQuoteHint positive & negative guards
+      assert.equal(detectWindowsCmdSingleQuoteHint("python -c 'a < b' && echo ok", 255, "win32"), WINDOWS_CMD_SINGLE_QUOTE_HINT);
+      assert.equal(detectWindowsCmdSingleQuoteHint("echo '{o.get}' && echo ok", 1, "win32"), WINDOWS_CMD_SINGLE_QUOTE_HINT);
+      assert.equal(detectWindowsCmdSingleQuoteHint("python -c 'a < b' && echo ok", 0, "win32"), null);
+      assert.equal(detectWindowsCmdSingleQuoteHint("python -c 'a < b' && echo ok", 255, "linux"), null);
+      assert.equal(detectWindowsCmdSingleQuoteHint("$env:X = '1'; python -c 'a < b'", 1, "win32"), null);
+      assert.equal(detectWindowsCmdSingleQuoteHint("echo don't fail && echo it's ok", 1, "win32"), null);
+      assert.equal(detectWindowsCmdSingleQuoteHint('echo "a < b" && exit /b 1', 1, "win32"), null);
+
+      if (process.platform === "win32") {
+        // 4. Live Windows execution of single-quoted inline node script with `{}` and `<`
+        const nodeQuoted = JSON.stringify(process.execPath);
+        const liveDirect = await runShellCommandAsync(
+          `${nodeQuoted} -e 'const o = { a: 1 }; console.log(o.a < 2 ? "DIRECT_SQ_OK" : "NO")'`,
+          { cwd: tmp, timeoutMs: 10_000 },
+        );
+        assert.equal(liveDirect.exitCode, 0, liveDirect.stderr);
+        assert.match(liveDirect.stdout, /DIRECT_SQ_OK/);
+
+        // 5. Live Windows runChecks compact + full modes append hint on cmd.exe failure with '<' inside '...'
+        const cmdFail = "cmd /c echo 'a < b' && exit /b 1";
+        for (const outputMode of ["compact", "full"] as const) {
+          const checkRes = await runChecks({
+            cwd: tmp,
+            outputMode,
+            commands: [{ name: "sq-fail", command: cmdFail }],
+          });
+          assert.equal(checkRes.isError, false);
+          assert.match(checkRes.text, /FAIL/);
+          assert.ok(checkRes.text.includes(WINDOWS_CMD_SINGLE_QUOTE_HINT));
+        }
+      }
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }
