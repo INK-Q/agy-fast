@@ -26,6 +26,7 @@ import {
   MAX_ENCLOSING_CONCURRENCY,
   MAX_ENCLOSING_FILES,
   stripCommentsPreservingStrings,
+  createSymbolClassifier,
 } from "../src/utils/smart-search.js";
 
 describe("batch_search", () => {
@@ -3898,5 +3899,23 @@ describe("batch_search", () => {
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("createSymbolClassifier C preprocessor lines", () => {
+  it("buckets #define / #ifdef lines as symbol hits instead of comments", () => {
+    const classify = createSymbolClassifier("MAX_SIZE");
+    assert.equal(classify("src/buf.c", "#define MAX_SIZE 1024"), "definitions");
+    assert.equal(classify("include/buf.hpp", "#  define MAX_SIZE(x) ((x) * 2)"), "definitions");
+    assert.equal(classify("src/buf.c", "#ifdef MAX_SIZE"), "usages");
+    assert.equal(classify("src/buf.c", "#if MAX_SIZE > 8"), "usages");
+    assert.equal(
+      classify("scripts/build.sh", "# MAX_SIZE must stay a power of two"),
+      "tests/comments",
+    );
+    // Hash-comment languages (Python, Shell, YAML) must still treat `# if ...` / `# define ...` / `# error ...` as comments
+    assert.equal(classify("scripts/build.sh", "# define MAX_SIZE before calling"), "tests/comments");
+    assert.equal(classify("src/app.py", "# if MAX_SIZE > 8, shrink buffer"), "tests/comments");
+    assert.equal(classify("config.yml", "# warning: MAX_SIZE is deprecated"), "tests/comments");
   });
 });
