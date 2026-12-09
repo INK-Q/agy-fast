@@ -10,6 +10,7 @@ import {
   runApplyEdits,
   type FileEdit,
 } from "../src/tools/apply-edits.js";
+import { WINDOWS_CMD_SINGLE_QUOTE_HINT } from "../src/utils/exec-utils.js";
 
 describe("apply_edits", () => {
   let tmpDir: string;
@@ -3689,5 +3690,18 @@ describe("apply_edits", () => {
       afterDashTimeoutRes.text,
       /Hint: command looks like a watch\/dev-server process/,
     );
+
+    if (process.platform === "win32") {
+      const sqVerifyRes = await runApplyEdits({
+        cwd: tmpDir,
+        edits: [
+          { path: "verify-ci.js", hunks: [{ target: "v = 5", replacement: "v = 6" }] },
+        ],
+        verify: "cmd /c echo 'a < b' && exit /b 1",
+      });
+      assert.equal(sqVerifyRes.isError, false);
+      assert.match(sqVerifyRes.text, /Verify \[FAIL/);
+      assert.ok(sqVerifyRes.text.includes(WINDOWS_CMD_SINGLE_QUOTE_HINT));
+    }
   });
 });

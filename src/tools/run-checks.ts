@@ -13,6 +13,7 @@ import {
   MCP_CALL_BUDGET_SEC,
   buildNonInteractiveCheckEnv,
   detectWatchModeHint,
+  detectWindowsCmdSingleQuoteHint,
   runShellCommandAsync,
   type ExecResult,
 } from "../utils/exec-utils.js";
@@ -647,7 +648,15 @@ export async function runChecks(
             ? `spawn error: ${result.error}`
             : combined || "(no output)";
           const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
-          const rawBody = watchHint ? `${baseBody}\n${watchHint}` : baseBody;
+          const sqHint =
+            !result.error && !result.timedOut && !passed
+              ? detectWindowsCmdSingleQuoteHint(spec.command, result.exitCode, process.platform, {
+                  cwd: spec.cwd,
+                  env: checkEnv,
+                })
+              : null;
+          const hints = [watchHint, sqHint].filter(Boolean);
+          const rawBody = hints.length > 0 ? `${baseBody}\n${hints.join("\n")}` : baseBody;
           const fullBlock = `${fullPrefix}${rawBody}`;
           return {
             notRun: false as const,
@@ -780,9 +789,18 @@ export async function runChecks(
         error: result.error,
       });
       const watchHint = result.timedOut ? detectWatchModeHint(spec.command) : null;
-      const prepared = watchHint
-        ? { ...rawPrepared, bodyText: `${rawPrepared.bodyText}\n${watchHint}` }
-        : rawPrepared;
+      const sqHint =
+        !result.error && !result.timedOut && !passed
+          ? detectWindowsCmdSingleQuoteHint(spec.command, result.exitCode, process.platform, {
+              cwd: spec.cwd,
+              env: checkEnv,
+            })
+          : null;
+      const hints = [watchHint, sqHint].filter(Boolean);
+      const prepared =
+        hints.length > 0
+          ? { ...rawPrepared, bodyText: `${rawPrepared.bodyText}\n${hints.join("\n")}` }
+          : rawPrepared;
       const pass1Ceiling = Math.max(maxChars, prepared.bodyText.length + 256);
       const pass1Meta = renderPreparedCompactCommandOutput(prepared, pass1Ceiling);
       compactFailPrepared.push({

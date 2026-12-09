@@ -14,6 +14,7 @@ import {
   MCP_CALL_BUDGET_SEC,
   buildNonInteractiveCheckEnv,
   detectWatchModeHint,
+  detectWindowsCmdSingleQuoteHint,
   runShellCommandAsync,
 } from "../utils/exec-utils.js";
 import {
@@ -2830,10 +2831,11 @@ export async function runApplyEdits(
       ? Math.max(300, Math.min(7_500, Math.trunc(rawMaxVerifyChars)))
       : 4000;
 
+    const verifyEnv = buildNonInteractiveCheckEnv();
     const res = await runShellCommandAsync(verifySpec.command, {
       cwd: verifyCwd,
       timeoutMs,
-      env: buildNonInteractiveCheckEnv(),
+      env: verifyEnv,
     });
 
     const status = res.timedOut
@@ -2853,9 +2855,18 @@ export async function runApplyEdits(
       error: res.error,
     });
     const watchHint = res.timedOut ? detectWatchModeHint(verifySpec.command) : null;
-    const preparedVerify = watchHint
-      ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}\n${watchHint}` }
-      : rawPreparedVerify;
+    const sqHint =
+      !res.error && !res.timedOut && res.exitCode !== 0
+        ? detectWindowsCmdSingleQuoteHint(verifySpec.command, res.exitCode, process.platform, {
+            cwd: verifyCwd,
+            env: verifyEnv,
+          })
+        : null;
+    const hints = [watchHint, sqHint].filter(Boolean);
+    const preparedVerify =
+      hints.length > 0
+        ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}\n${hints.join("\n")}` }
+        : rawPreparedVerify;
 
     // Surface verify failures on the very first line so models skimming the
     // header never miss a broken post-edit check.
