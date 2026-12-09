@@ -1951,6 +1951,107 @@ rl.on("line", (line) => {
     }
   });
 
+  it("upgrades bare-node copied installs to resolved absolute nodePath and heals up-to-date legacy installs", async () => {
+    const npHome = await fs.mkdtemp(path.join(rootTmp, "home-nodepath-upd-"));
+    const pluginDir = path.join(npHome, ".gemini", "config", "plugins", "agy-fast");
+    const cacheDir = path.join(npHome, ".gemini", "cache", "agy-fast");
+    await copyRuntimeFixture(pluginDir, "0.2.0", "release-0.2.0");
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: npHome,
+      USERPROFILE: npHome,
+      AGY_FAST_CACHE_DIR: cacheDir,
+      AGY_FAST_REPO: originRepoUrl,
+    };
+    delete env.GEMINI_HOME;
+    delete env.ANTIGRAVITY_APP_DATA_DIR;
+
+    // Confirm legacy fixture starts with bare "node"
+    const beforeMcp = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { fast: { command: string } } };
+    const beforeHooks = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "hooks.json"), "utf8"),
+    ) as { "agy-fast-snapshot": { SessionStart: Array<{ command: string }> } };
+    assert.equal(beforeMcp.mcpServers.fast.command, "node");
+    assert.match(beforeHooks["agy-fast-snapshot"].SessionStart[0]!.command, /^node -e /);
+
+    // 1. runPluginUpdate upgrades bare "node" to resolved absolute Node executable
+    const updRes = await runPluginUpdate({
+      pluginDir,
+      repoUrl: originRepoUrl,
+      env,
+    });
+    assert.equal(updRes.status, "updated");
+
+    const afterMcp = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { fast: { command: string } } };
+    const afterHooks = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "hooks.json"), "utf8"),
+    ) as { "agy-fast-snapshot": { SessionStart: Array<{ command: string }> } };
+    assert.notEqual(afterMcp.mcpServers.fast.command, "node");
+    assert.ok(path.isAbsolute(afterMcp.mcpServers.fast.command));
+    assert.equal(afterHooks["agy-fast-snapshot"].SessionStart[0]!.command.startsWith("node "), false);
+
+    // 2. Reverting mcp_config.json + hooks.json back to bare "node" on an already up-to-date
+    //    install is healed automatically by `scripts/install.mjs update`
+    await fs.copyFile(path.join(REPO_ROOT, "mcp_config.json"), path.join(pluginDir, "mcp_config.json"));
+    await fs.copyFile(path.join(REPO_ROOT, "hooks.json"), path.join(pluginDir, "hooks.json"));
+    const healOut = execFileSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "update", "--target", pluginDir],
+      { env, encoding: "utf8" },
+    );
+    assert.match(healOut, /already up to date/i);
+    const healedMcp = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { fast: { command: string } } };
+    assert.notEqual(healedMcp.mcpServers.fast.command, "node");
+    assert.ok(path.isAbsolute(healedMcp.mcpServers.fast.command));
+
+    // 3. Persisted nodePath: "node" is honored by runPluginUpdate across updates
+    await fs.writeFile(
+      path.join(cacheDir, "config.json"),
+      JSON.stringify({ nodePath: "node" }),
+      "utf8",
+    );
+    const bareForceRes = await runPluginUpdate({
+      pluginDir,
+      force: true,
+      repoUrl: originRepoUrl,
+      env,
+    });
+    assert.equal(bareForceRes.status, "updated");
+    const keptBareMcp = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { fast: { command: string } } };
+    assert.equal(keptBareMcp.mcpServers.fast.command, "node");
+
+    // 4. Stale/deleted pinned Node path on an up-to-date install is also self-healed by `update` under auto mode
+    await fs.writeFile(path.join(cacheDir, "config.json"), JSON.stringify({}), "utf8");
+    const staleMcp = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { fast: { command: string } } };
+    staleMcp.mcpServers.fast.command = path.join(npHome, "removed-node-v20");
+    await fs.writeFile(
+      path.join(pluginDir, "mcp_config.json"),
+      `${JSON.stringify(staleMcp, null, 2)}\n`,
+      "utf8",
+    );
+    execFileSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "update", "--target", pluginDir],
+      { env, encoding: "utf8" },
+    );
+    const rehealedMcp = JSON.parse(
+      await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+    ) as { mcpServers: { fast: { command: string } } };
+    assert.notEqual(rehealedMcp.mcpServers.fast.command, path.join(npHome, "removed-node-v20"));
+    assert.ok(path.isAbsolute(rehealedMcp.mcpServers.fast.command));
+  });
+
   it("fails closed on confirmed SHA256SUMS.txt asset errors and guards non-string config.json values", async () => {
     const repoUrl = "https://github.com/example/agy-fast-test.git";
 

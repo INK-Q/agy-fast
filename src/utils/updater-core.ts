@@ -4,6 +4,12 @@ import { promises as fs, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
+import {
+  extractSessionStartNodeArgs,
+  parseNodePathPreference,
+  renderSessionStartHookCommand,
+  resolveNodeCommandForPlugin,
+} from "./node-path.js";
 
 export const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 export const DEFAULT_GITHUB_SLUG = "INK-Q/agy-fast";
@@ -76,6 +82,7 @@ export interface UpdaterConfig {
   editsFormat?: "auto" | "array" | "string";
   toolLoading?: ToolLoadingMode;
   toolProfile?: ToolProfile;
+  nodePath?: string;
 }
 
 export interface ResolvedUpdaterSettings {
@@ -86,6 +93,7 @@ export interface ResolvedUpdaterSettings {
   repoUrl: string;
   toolLoading: ToolLoadingMode;
   toolProfile: ToolProfile;
+  nodePath: string;
 }
 
 export interface UpdateState {
@@ -808,6 +816,7 @@ export async function applyToolLoadingToMcpConfig(
   pluginDir: string,
   mode: ToolLoadingMode,
   profile: ToolProfile = "full",
+  nodeCommand?: string,
 ): Promise<boolean> {
   const mcpPath = path.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonFile<Record<string, unknown>>(mcpPath);
@@ -822,6 +831,10 @@ export async function applyToolLoadingToMcpConfig(
   }
   const fastObj = fast as Record<string, unknown>;
   const enabledTools = TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
+
+  if (typeof nodeCommand === "string" && nodeCommand.trim()) {
+    fastObj.command = nodeCommand.trim();
+  }
 
   if (Array.isArray(fastObj.args)) {
     const cleanedArgs: unknown[] = [];
@@ -852,6 +865,39 @@ export async function applyToolLoadingToMcpConfig(
     fastObj.tools = toolsMap;
   }
   await writeJsonAtomically(mcpPath, cfg);
+  return true;
+}
+
+export async function applyNodeCommandToHooksConfig(
+  pluginDir: string,
+  nodeCommand: string,
+): Promise<boolean> {
+  const hooksPath = path.join(pluginDir, "hooks.json");
+  const cfg = await readJsonFile<Record<string, unknown>>(hooksPath);
+  if (!cfg) return false;
+  const snapshot = cfg["agy-fast-snapshot"];
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    return false;
+  }
+  const sessionStart = (snapshot as Record<string, unknown>).SessionStart;
+  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
+    return false;
+  }
+  let changed = false;
+  for (const entry of sessionStart) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.command !== "string") continue;
+    const nodeArgs = extractSessionStartNodeArgs(obj.command);
+    if (!nodeArgs) continue;
+    const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand);
+    if (nextCmd !== obj.command) {
+      obj.command = nextCmd;
+      changed = true;
+    }
+  }
+  if (!changed) return true;
+  await writeJsonAtomically(hooksPath, cfg);
   return true;
 }
 
@@ -886,6 +932,10 @@ export async function resolveUpdaterSettings(
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
   const toolProfile: ToolProfile = envToolProfile ?? cfgToolProfile ?? "full";
 
+  const envNodePath = parseNodePathPreference(env.AGY_FAST_NODE_PATH, env);
+  const cfgNodePath = parseNodePathPreference(cfg.nodePath, env);
+  const nodePath = envNodePath || cfgNodePath || "auto";
+
   const cfgRepoUrl = typeof cfg.repoUrl === "string" ? cfg.repoUrl.trim() : "";
   const repoUrl = env.AGY_FAST_REPO?.trim() || cfgRepoUrl || DEFAULT_REPO_URL;
 
@@ -897,6 +947,7 @@ export async function resolveUpdaterSettings(
     repoUrl,
     toolLoading,
     toolProfile,
+    nodePath,
   };
 }
 
@@ -1962,11 +2013,25 @@ export async function runPluginUpdate(
         );
       }
     } else {
+      const existingMcp = await readJsonFile<{
+        mcpServers?: { fast?: { command?: unknown } };
+      }>(path.join(pluginDir, "mcp_config.json"));
+      const existingCommand =
+        typeof existingMcp?.mcpServers?.fast?.command === "string"
+          ? existingMcp.mcpServers.fast.command
+          : null;
+      const resolvedNode = resolveNodeCommandForPlugin({
+        modeOrPath: settings.nodePath,
+        env,
+        existingCommand,
+      });
       await applyToolLoadingToMcpConfig(
         stagingDir,
         settings.toolLoading,
         settings.toolProfile,
+        resolvedNode.command,
       );
+      await applyNodeCommandToHooksConfig(stagingDir, resolvedNode.command);
       await syncRuntimeFilesAtomically(stagingDir, pluginDir);
     }
 

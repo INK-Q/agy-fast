@@ -234,6 +234,37 @@ test("explicit and installed shell invocations forward mcp and mcp-config withou
     });
     assert.equal(spillInstallDefault.status, 0, spillInstallDefault.stderr);
     assert.deepEqual(JSON.parse(spillInstallDefault.stdout), ["install", "--spill", "off"]);
+
+    // --node-path consumes its value accurately for subcommand detection
+    const nodePathBeforeSubcmd = spawnSync("sh", [localShell, "--node-path", "auto", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(nodePathBeforeSubcmd.status, 0, nodePathBeforeSubcmd.stderr);
+    assert.deepEqual(JSON.parse(nodePathBeforeSubcmd.stdout), ["--node-path", "auto", "doctor"]);
+
+    const nodePathValueMatchesSubcmd = spawnSync("sh", [localShell, "--node-path", "doctor"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(nodePathValueMatchesSubcmd.status, 0, nodePathValueMatchesSubcmd.stderr);
+    assert.deepEqual(JSON.parse(nodePathValueMatchesSubcmd.stdout), ["install", "--node-path", "doctor"]);
+
+    // When PATH has no node, install.sh resolves Node via fallback locations / ANTIGRAVITY_NODE_PATH
+    const noPathEnv: NodeJS.ProcessEnv = {
+      ...env,
+      PATH: "",
+      ANTIGRAVITY_NODE_PATH: process.execPath,
+    };
+    const fallbackNodeRes = spawnSync("/bin/sh", [localShell, "doctor"], {
+      cwd: project,
+      env: noPathEnv,
+      encoding: "utf8",
+    });
+    assert.equal(fallbackNodeRes.status, 0, fallbackNodeRes.stderr);
+    assert.deepEqual(JSON.parse(fallbackNodeRes.stdout), ["doctor"]);
   });
 });
 
