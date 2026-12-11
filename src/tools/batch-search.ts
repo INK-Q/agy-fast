@@ -3432,6 +3432,7 @@ async function executeSingleQuery(
             : {}),
           scanTruncated: res.truncated,
           budgetExceeded: res.budgetExceeded,
+          useOutlineCache: true,
         });
         return {
           header,
