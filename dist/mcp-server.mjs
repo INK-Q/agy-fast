@@ -9107,7 +9107,8 @@ async function buildEnclosingSection(params) {
     scanTruncated,
     budgetExceeded = false,
     maxEnclosingFiles = MAX_ENCLOSING_FILES,
-    enclosingConcurrency = MAX_ENCLOSING_CONCURRENCY
+    enclosingConcurrency = MAX_ENCLOSING_CONCURRENCY,
+    useOutlineCache = false
   } = params;
   const classify = symbolMode ? createSymbolClassifier(symbolMode.symbol, symbolMode.caseSensitive) : null;
   const rank = (b) => SYMBOL_BUCKETS.indexOf(b ?? "usages");
@@ -9142,9 +9143,19 @@ async function buildEnclosingSection(params) {
       if (isLikelyBinary(buf)) return;
       const raw = buf.toString("utf8");
       const content = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+      const lines = content.replace(/\r\n/g, "\n").split("\n");
+      const cached = useOutlineCache ? getCachedOutline(abs, st) : null;
+      const symbols = cached ? cached.symbols : extractSymbols2(abs, content);
+      if (useOutlineCache && !cached && buf.length === st.size && !raw.includes("\uFFFD")) {
+        setCachedOutline(abs, st, {
+          lineCount: lines.length,
+          encoding: "utf-8",
+          symbols
+        });
+      }
       fileData.set(file, {
-        lines: content.replace(/\r\n/g, "\n").split("\n"),
-        symbols: extractSymbols2(abs, content)
+        lines,
+        symbols
       });
     } catch {
     }
@@ -19153,7 +19164,8 @@ ${body}${footer}${permNote}` };
             }
           } : {},
           scanTruncated: res.truncated,
-          budgetExceeded: res.budgetExceeded
+          budgetExceeded: res.budgetExceeded,
+          useOutlineCache: true
         });
         return {
           header,

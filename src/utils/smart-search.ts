@@ -5,6 +5,7 @@ import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
 import { DEFAULT_IGNORE_DIRS, isLikelyBinary, resolvePath, toPosixPath } from "./fs-utils.js";
 import { sliceSafeChars } from "./output-filter.js";
 import { formatDidYouMeanSuffix, isEnoentError } from "./path-suggest.js";
+import { getCachedOutline, setCachedOutline } from "./workspace-cache.js";
 
 export interface SmartSearchLine {
   lineNumber: number;
@@ -371,6 +372,7 @@ export async function buildEnclosingSection(params: {
   budgetExceeded?: boolean;
   maxEnclosingFiles?: number;
   enclosingConcurrency?: number;
+  useOutlineCache?: boolean;
 }): Promise<RenderedSmartSection> {
   const {
     header,
@@ -382,6 +384,7 @@ export async function buildEnclosingSection(params: {
     budgetExceeded = false,
     maxEnclosingFiles = MAX_ENCLOSING_FILES,
     enclosingConcurrency = MAX_ENCLOSING_CONCURRENCY,
+    useOutlineCache = false,
   } = params;
 
   const classify = symbolMode ? createSymbolClassifier(symbolMode.symbol, symbolMode.caseSensitive) : null;
@@ -424,9 +427,19 @@ export async function buildEnclosingSection(params: {
       if (isLikelyBinary(buf)) return;
       const raw = buf.toString("utf8");
       const content = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+      const lines = content.replace(/\r\n/g, "\n").split("\n");
+      const cached = useOutlineCache ? getCachedOutline(abs, st) : null;
+      const symbols = cached ? cached.symbols : extractSymbols(abs, content);
+      if (useOutlineCache && !cached && buf.length === st.size && !raw.includes("\uFFFD")) {
+        setCachedOutline(abs, st, {
+          lineCount: lines.length,
+          encoding: "utf-8",
+          symbols,
+        });
+      }
       fileData.set(file, {
-        lines: content.replace(/\r\n/g, "\n").split("\n"),
-        symbols: extractSymbols(abs, content),
+        lines,
+        symbols,
       });
     } catch { /* fallback */ }
   });

@@ -11,6 +11,8 @@ import {
   formatDidYouMeanSuffix,
   suggestSimilarPaths,
 } from "../src/utils/path-suggest.js";
+import { buildEnclosingSection } from "../src/utils/smart-search.js";
+import { extractSymbols } from "../src/tools/outliners/index.js";
 import { buildWorkspaceSnapshot } from "../src/utils/snapshot.js";
 import {
   clearWorkspaceCaches,
@@ -191,6 +193,42 @@ describe("workspace-cache", () => {
         createdAtMs: Date.now() - 10_000,
       });
       assert.equal(getCachedWorkspaceFileIndex(dir, false, Date.now(), 5_000), null);
+    });
+  });
+
+  it("reuses and populates outline cache in batch_search enclosing mode", async () => {
+    clearWorkspaceCaches();
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "worker.ts");
+      await fs.writeFile(
+        file,
+        "export function computeDelta(a: number, b: number) {\n  const needle = a - b;\n  return needle * 2;\n}\n",
+        "utf8",
+      );
+
+      assert.equal(getWorkspaceCacheStats().outlines, 0);
+      const searchRes = await runBatchSearch({
+        cwd: dir,
+        queries: [{ type: "text", pattern: "const needle", enclosing: true }],
+      });
+      assert.equal(searchRes.isError, false);
+      assert.match(searchRes.text, /\[function computeDelta L1-L4\]/);
+      assert.equal(getWorkspaceCacheStats().outlines, 1);
+
+      let extractCalls = 0;
+      const cachedRes = await buildEnclosingSection({
+        header: "## Query 1 [text] const needle",
+        baseCwd: dir,
+        files: [{ file: "worker.ts", lines: [{ lineNumber: 2, text: "  const needle = a - b;", isMatch: true }] }],
+        extractSymbols: (fp, content) => {
+          extractCalls += 1;
+          return extractSymbols(fp, content);
+        },
+        scanTruncated: false,
+        useOutlineCache: true,
+      });
+      assert.equal(extractCalls, 0);
+      assert.match(cachedRes.text, /\[function computeDelta L1-L4\]/);
     });
   });
 });
