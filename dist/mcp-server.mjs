@@ -22654,8 +22654,12 @@ async function runAgyFastCli(argv, io = {}) {
 }
 var GIT_QUERY_ERROR_LINE_RE = /^## Query \d+ \[git\] [^\n]*\nERROR: (?:Path does not exist:|Query 'pattern' must be |multiline must be |enclosing must be |Invalid |Unsupported |Unterminated quote in git query|Empty git query\.|Git (?:query must start with |subcommand ')|Shell operator '|Flag '|Expected commit ref |Positional (?:branch|tag) argument|Mutating |Remote target '|git (?:query timed out|execution error:|exited with code )|fatal:|error:|usage: git |致命错误：|错误：|用法：git )/;
 var SLICE_VALID_BLOCK_RE = /\n--- L\d+-L\d+ \((?:of \d+|out of bounds; file has \d+ lines)\) ---/;
+var SYMBOLS_VALID_BLOCK_RE = /\n--- \[[^\]]+\] [^\n]+ L\d+-L\d+ \(of \d+\) ---/;
 function isOutlineOrSliceErrorSection(sec) {
-  if (/^## (?:Outline|Skeleton): [^\n]*\nERROR: /.test(sec)) {
+  if (/^## (?:Outline|Skeleton|Symbols): [^\n]*\nERROR: /.test(sec)) {
+    return true;
+  }
+  if (/^## Symbols: [^\n]*\n--- Symbol '[^'\n]+' NOT FOUND ---/.test(sec) && !SYMBOLS_VALID_BLOCK_RE.test(sec)) {
     return true;
   }
   return /^## Slice: [^\n]*\nERROR: /.test(sec) && !SLICE_VALID_BLOCK_RE.test(sec);

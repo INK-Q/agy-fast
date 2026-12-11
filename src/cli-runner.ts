@@ -1335,9 +1335,16 @@ const GIT_QUERY_ERROR_LINE_RE =
 
 const SLICE_VALID_BLOCK_RE =
   /\n--- L\d+-L\d+ \((?:of \d+|out of bounds; file has \d+ lines)\) ---/;
+const SYMBOLS_VALID_BLOCK_RE = /\n--- \[[^\]]+\] [^\n]+ L\d+-L\d+ \(of \d+\) ---/;
 
 function isOutlineOrSliceErrorSection(sec: string): boolean {
-  if (/^## (?:Outline|Skeleton): [^\n]*\nERROR: /.test(sec)) {
+  if (/^## (?:Outline|Skeleton|Symbols): [^\n]*\nERROR: /.test(sec)) {
+    return true;
+  }
+  if (
+    /^## Symbols: [^\n]*\n--- Symbol '[^'\n]+' NOT FOUND ---/.test(sec) &&
+    !SYMBOLS_VALID_BLOCK_RE.test(sec)
+  ) {
     return true;
   }
   return /^## Slice: [^\n]*\nERROR: /.test(sec) && !SLICE_VALID_BLOCK_RE.test(sec);
