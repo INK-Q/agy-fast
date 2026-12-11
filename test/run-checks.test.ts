@@ -4635,4 +4635,65 @@ describe("run_checks", () => {
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
+
+  it("collapses PASS stdout first when outputMode='full' overflows with mixed PASS+FAIL, preserving non-overflow and all-PASS full runs", async () => {
+    const nodeBin = JSON.stringify(process.execPath);
+    const prevSpill = process.env.AGY_FAST_SPILL;
+    process.env.AGY_FAST_SPILL = "off";
+    try {
+      // 1. Mixed PASS+FAIL overflow in full mode collapses verbose PASS and gives FAIL >70% of budget
+      const mixedOverflow = await runChecks({
+        outputMode: "full",
+        maxChars: 2400,
+        commands: [
+          {
+            name: "verbose-pass",
+            command: `${nodeBin} -e "for (let i = 0; i < 120; i++) console.log('PASS_NOISE_' + i + '_' + 'p'.repeat(30))"`,
+          },
+          {
+            name: "verbose-fail",
+            command: `${nodeBin} -e "for (let i = 0; i < 60; i++) console.error('FAIL_DIAG_' + i + '_' + 'f'.repeat(24)); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.equal(mixedOverflow.isError, false);
+      assert.ok(mixedOverflow.text.length <= 2400);
+      assert.match(mixedOverflow.text, /\[PASS\b[^\n]*verbose-pass[^\n]*collapsed/);
+      assert.doesNotMatch(mixedOverflow.text, /PASS_NOISE_0_/);
+      const failIdx = mixedOverflow.text.indexOf("## [FAIL");
+      assert.ok(failIdx > 0, "Expected FAIL section");
+      assert.ok(
+        mixedOverflow.text.length - failIdx >= 1650,
+        `Expected FAIL section to receive >=1650 chars after PASS collapse, got ${mixedOverflow.text.length - failIdx}`,
+      );
+      assert.match(mixedOverflow.text, /Tip: omit outputMode \(defaults to "compact"\)/);
+
+      // 2. Non-overflow mixed PASS+FAIL in full mode keeps PASS stdout intact
+      const mixedFits = await runChecks({
+        outputMode: "full",
+        maxChars: 4000,
+        commands: [
+          { name: "warn-pass", command: `${nodeBin} -e "console.log('EXIT0_WARNING_VISIBLE')"` },
+          { name: "small-fail", command: `${nodeBin} -e "console.error('SMALL_FAIL'); process.exit(1)"` },
+        ],
+      });
+      assert.match(mixedFits.text, /EXIT0_WARNING_VISIBLE/);
+      assert.match(mixedFits.text, /SMALL_FAIL/);
+
+      // 3. All-PASS overflow in full mode keeps water-filled PASS output (exit-0 warning mode)
+      const allPassOverflow = await runChecks({
+        outputMode: "full",
+        maxChars: 1400,
+        commands: [
+          { name: "p1", command: `${nodeBin} -e "for (let i = 0; i < 60; i++) console.log('P1_WARN_' + i)"` },
+          { name: "p2", command: `${nodeBin} -e "for (let i = 0; i < 60; i++) console.log('P2_WARN_' + i)"` },
+        ],
+      });
+      assert.match(allPassOverflow.text, /P1_WARN_0/);
+      assert.match(allPassOverflow.text, /P2_WARN_0/);
+    } finally {
+      if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
+      else process.env.AGY_FAST_SPILL = prevSpill;
+    }
+  });
 });
