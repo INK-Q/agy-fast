@@ -21024,6 +21024,7 @@ ${hints.join("\n")}` : baseBody;
     return {
       notRun: false,
       isFailFastStop: false,
+      passed: Boolean(passed),
       spec,
       echoCmd,
       headerLine,
@@ -21167,6 +21168,9 @@ ${hints.join("\n")}` } : rawPrepared;
       const initialRawChars = initialRawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const initialRawBytes = initialRawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const needsFailFastCollapse = initialRawChars > availChars || initialRawBytes > availBytes;
+      const hasFullFailure = initialRawEntries.some(
+        (entry) => !entry.notRun && !entry.isFailFastStop && !entry.passed
+      );
       const rawEntries = needsFailFastCollapse ? initialRawEntries.map((entry) => {
         if (!entry.notRun && entry.isFailFastStop) {
           const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
@@ -21180,11 +21184,26 @@ ${hints.join("\n")}` } : rawPrepared;
             byteSize: Buffer.byteLength(compactLine, "utf8")
           };
         }
+        if (hasFullFailure && !entry.notRun && !entry.isFailFastStop && entry.passed && entry.rawBody !== "(no output)") {
+          const compactPass = `${entry.headerLine}: passed (${entry.byteSize} B output collapsed)`;
+          const compactPassBytes = Buffer.byteLength(compactPass, "utf8");
+          if (compactPass.length < entry.charSize || compactPassBytes < entry.byteSize) {
+            truncated = true;
+            fullModeTruncated = true;
+            return {
+              ...entry,
+              rawBody: `passed (${entry.byteSize} B output collapsed)`,
+              fullBlock: compactPass,
+              charSize: compactPass.length,
+              byteSize: compactPassBytes
+            };
+          }
+        }
         return entry;
       }) : initialRawEntries;
       const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
-      const willTruncateFull = totalRawFullChars > availChars || totalRawFullBytes > availBytes;
+      const willTruncateFull = fullModeTruncated || totalRawFullChars > availChars || totalRawFullBytes > availBytes;
       const canReserveFullTip = willTruncateFull && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
       const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
       const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;

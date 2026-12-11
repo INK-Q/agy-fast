@@ -661,6 +661,7 @@ export async function runChecks(
           return {
             notRun: false as const,
             isFailFastStop: false as const,
+            passed: Boolean(passed),
             spec,
             echoCmd,
             headerLine,
@@ -872,9 +873,13 @@ export async function runChecks(
       const initialRawBytes = initialRawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const needsFailFastCollapse =
         initialRawChars > availChars || initialRawBytes > availBytes;
+      const hasFullFailure = initialRawEntries.some(
+        (entry) => !entry.notRun && !entry.isFailFastStop && !entry.passed,
+      );
 
-      // Collapse verbose [SKIPPED]/[CANCELLED] command echoes BEFORE water-fill
-      // budgeting when the batch overflows so they never starve [FAIL] diagnostics.
+      // Collapse verbose [SKIPPED]/[CANCELLED] echoes — and in mixed PASS+FAIL
+      // overflow, collapse passing stdout first — BEFORE water-fill budgeting so
+      // passing output never starves [FAIL]/[ERROR]/[TIMEOUT] diagnostics.
       const rawEntries = needsFailFastCollapse
         ? initialRawEntries.map((entry) => {
             if (!entry.notRun && entry.isFailFastStop) {
@@ -889,6 +894,27 @@ export async function runChecks(
                 byteSize: Buffer.byteLength(compactLine, "utf8"),
               };
             }
+            if (
+              hasFullFailure &&
+              !entry.notRun &&
+              !entry.isFailFastStop &&
+              entry.passed &&
+              entry.rawBody !== "(no output)"
+            ) {
+              const compactPass = `${entry.headerLine}: passed (${entry.byteSize} B output collapsed)`;
+              const compactPassBytes = Buffer.byteLength(compactPass, "utf8");
+              if (compactPass.length < entry.charSize || compactPassBytes < entry.byteSize) {
+                truncated = true;
+                fullModeTruncated = true;
+                return {
+                  ...entry,
+                  rawBody: `passed (${entry.byteSize} B output collapsed)`,
+                  fullBlock: compactPass,
+                  charSize: compactPass.length,
+                  byteSize: compactPassBytes,
+                };
+              }
+            }
             return entry;
           })
         : initialRawEntries;
@@ -896,7 +922,9 @@ export async function runChecks(
       const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const willTruncateFull =
-        totalRawFullChars > availChars || totalRawFullBytes > availBytes;
+        fullModeTruncated ||
+        totalRawFullChars > availChars ||
+        totalRawFullBytes > availBytes;
       const canReserveFullTip =
         willTruncateFull &&
         hasPassingOutputInFullMode &&
