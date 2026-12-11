@@ -37,7 +37,9 @@ import {
   truncateHeadTailWithByteNotice,
   truncateWithByteNotice,
 } from "../utils/output-filter.js";
+import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
 import { reserveSpill } from "../utils/spill.js";
+import { invalidateCachesAfterWrite } from "../utils/workspace-cache.js";
 
 export interface EditHunk {
   target: string;
@@ -1379,6 +1381,19 @@ async function commitPlannedWrites(plans: PlannedWrite[]): Promise<void> {
       }
     }
     await writePlannedFiles(plans);
+    const affectedPaths: string[] = [];
+    let createdAny = false;
+    for (const plan of plans) {
+      if (plan.isNoOp) continue;
+      affectedPaths.push(plan.absPath);
+      if (plan.writeTargetPath !== plan.absPath) {
+        affectedPaths.push(plan.writeTargetPath);
+      }
+      if (plan.created) createdAny = true;
+    }
+    if (affectedPaths.length > 0) {
+      invalidateCachesAfterWrite(affectedPaths, createdAny);
+    }
   } finally {
     release();
   }
@@ -2651,8 +2666,11 @@ export async function runApplyEdits(
             : `${item.relPath}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`,
         );
       } else {
+        const hint = isEnoentError(err)
+          ? await formatDidYouMeanSuffix(item.absPath, baseCwd)
+          : "";
         errors.push(
-          `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`,
+          `${item.relPath}: ${err instanceof Error ? err.message : String(err)}${hint}`,
         );
       }
       continue;

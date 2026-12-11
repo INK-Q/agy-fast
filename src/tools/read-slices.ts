@@ -1,3 +1,4 @@
+import { promises as fs, type Stats } from "node:fs";
 import path from "node:path";
 import {
   formatCorruptedArrayError,
@@ -21,6 +22,8 @@ import {
   computeWaterFillBudgets,
   fitSectionsToByteBudget,
 } from "../utils/output-filter.js";
+import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
+import { getCachedOutline, setCachedOutline } from "../utils/workspace-cache.js";
 import {
   buildSkeletonSection,
   extractSkeleton,
@@ -743,11 +746,11 @@ export async function runReadSlices(
 
   const fileCache = new Map<
     string,
-    { lines: string[]; size: number; encoding: TextFileEncoding }
+    { lines: string[]; size: number; rawBytes: number; encoding: TextFileEncoding; stat?: Stats }
   >();
   async function loadLines(
     absPath: string,
-  ): Promise<{ lines: string[]; size: number; encoding: TextFileEncoding }> {
+  ): Promise<{ lines: string[]; size: number; rawBytes: number; encoding: TextFileEncoding; stat?: Stats }> {
     const cached = fileCache.get(absPath);
     if (cached) return cached;
     const data = await readTextFile(absPath, undefined, {
@@ -755,10 +758,22 @@ export async function runReadSlices(
       allowLegacyEncoding: true,
     });
     const lines = data.content.replace(/\r\n/g, "\n").split("\n");
-    const entry = { lines, size: data.size, encoding: data.encoding };
+    const entry = {
+      lines,
+      size: data.size,
+      rawBytes: data.rawBuffer.byteLength,
+      encoding: data.encoding,
+      stat: data.stat,
+    };
     fileCache.set(absPath, entry);
     return entry;
   }
+  let remainingSuggestHints = 5;
+  const maybeDidYouMean = async (err: unknown, absPath: string): Promise<string> => {
+    if (!isEnoentError(err) || remainingSuggestHints <= 0) return "";
+    remainingSuggestHints--;
+    return formatDidYouMeanSuffix(absPath, baseCwd);
+  };
   const formatEncodingTag = (encoding: TextFileEncoding): string =>
     encoding === "gb18030" ? " [encoding: gb18030 (read-only)]" : "";
 
@@ -777,8 +792,37 @@ export async function runReadSlices(
         const relPath =
           toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
         try {
-          const { lines, encoding } = await loadLines(absPath);
-          const symbols = extractSymbolsFromLines(absPath, lines);
+          let checkedOutlineCache = false;
+          if (outlineMode === "outline" && !fileCache.has(absPath)) {
+            checkedOutlineCache = true;
+            const stat = await fs.stat(absPath);
+            if (!stat.isFile()) {
+              throw new Error(`Not a regular file: ${absPath}`);
+            }
+            const cachedOutline = getCachedOutline(absPath, stat);
+            if (cachedOutline) {
+              return formatStandardOutlineSection(
+                relPath,
+                cachedOutline.lineCount,
+                cachedOutline.symbols,
+                formatEncodingTag(cachedOutline.encoding),
+              );
+            }
+          }
+          const { lines, encoding, stat, rawBytes } = await loadLines(absPath);
+          const statConsistent = Boolean(stat && rawBytes === stat.size);
+          const cachedSymbols =
+            !checkedOutlineCache && statConsistent && stat
+              ? getCachedOutline(absPath, stat)?.symbols
+              : undefined;
+          const symbols = cachedSymbols ?? extractSymbolsFromLines(absPath, lines);
+          if (!cachedSymbols && statConsistent && stat) {
+            setCachedOutline(absPath, stat, {
+              lineCount: lines.length,
+              encoding,
+              symbols,
+            });
+          }
           const encodingTag = formatEncodingTag(encoding);
           if (outlineMode === "skeleton") {
             return buildSkeletonSection(relPath, absPath, lines, symbols, encodingTag);
@@ -786,9 +830,10 @@ export async function runReadSlices(
           return formatStandardOutlineSection(relPath, lines, symbols, encodingTag);
         } catch (err) {
           const heading = outlineMode === "skeleton" ? "Skeleton" : "Outline";
+          const hint = await maybeDidYouMean(err, absPath);
           return {
             kind: "static",
-            fullText: `## ${heading}: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+            fullText: `## ${heading}: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}${hint}`,
           };
         }
       }),
@@ -862,9 +907,10 @@ export async function runReadSlices(
             fullText: `## Slice: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}\n${blocks.join("\n")}`,
           };
         } catch (err) {
+          const hint = await maybeDidYouMean(err, absPath);
           return {
             kind: "static",
-            fullText: `## Slice: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+            fullText: `## Slice: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}${hint}`,
           };
         }
       }),
@@ -921,9 +967,19 @@ export async function runReadSlices(
         const relPath =
           toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
         try {
-          const { lines, encoding } = await loadLines(absPath);
+          const { lines, encoding, stat, rawBytes } = await loadLines(absPath);
           const totalLines = lines.length;
-          const allSymbols = extractSymbolsFromLines(absPath, lines);
+          const statConsistent = Boolean(stat && rawBytes === stat.size);
+          const cachedSymbols =
+            statConsistent && stat ? getCachedOutline(absPath, stat)?.symbols : undefined;
+          const allSymbols = cachedSymbols ?? extractSymbolsFromLines(absPath, lines);
+          if (!cachedSymbols && statConsistent && stat) {
+            setCachedOutline(absPath, stat, {
+              lineCount: totalLines,
+              encoding,
+              symbols: allSymbols,
+            });
+          }
 
           const qualified: Array<{
             sym: SymbolEntry;
@@ -1050,9 +1106,10 @@ export async function runReadSlices(
             fullText: `## Symbols: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}\n${blocks.join("\n")}`,
           };
         } catch (err) {
+          const hint = await maybeDidYouMean(err, absPath);
           return {
             kind: "static",
-            fullText: `## Symbols: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+            fullText: `## Symbols: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}${hint}`,
           };
         }
       }),

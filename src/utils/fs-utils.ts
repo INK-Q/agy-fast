@@ -1,4 +1,4 @@
-import { promises as fs } from "node:fs";
+import { promises as fs, type Stats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -68,6 +68,7 @@ export interface TextFileContent {
   size: number;
   mode: number;
   rawBuffer: Buffer;
+  stat?: Stats;
 }
 
 export interface ReadTextFileOptions {
@@ -327,6 +328,7 @@ export async function readTextFile(
     size: stat.size,
     mode: stat.mode & 0o7777,
     rawBuffer: buf,
+    stat,
   };
 }
 

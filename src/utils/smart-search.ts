@@ -4,6 +4,7 @@ import type { SymbolEntry } from "../tools/outliners/index.js";
 import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
 import { DEFAULT_IGNORE_DIRS, isLikelyBinary, resolvePath, toPosixPath } from "./fs-utils.js";
 import { sliceSafeChars } from "./output-filter.js";
+import { formatDidYouMeanSuffix, isEnoentError } from "./path-suggest.js";
 
 export interface SmartSearchLine {
   lineNumber: number;
@@ -916,8 +917,18 @@ export async function runRelatedQuery(params: {
     cwd = rc;
     targetAbs = rt;
   }
-  const stat = await fs.stat(targetAbs).catch(() => null);
-  if (!stat) throw new Error(`Target file does not exist: ${trimmed}`);
+  let stat;
+  try {
+    stat = await fs.stat(targetAbs);
+  } catch (err) {
+    if (isEnoentError(err)) {
+      const hint = await formatDidYouMeanSuffix(targetAbs, cwd);
+      throw new Error(`Target file does not exist: ${trimmed}${hint}`);
+    }
+    throw new Error(
+      `Cannot access target file '${trimmed}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   if (!stat.isFile()) throw new Error(`Target path is a directory, expected a file: ${trimmed}`);
 
   const relTarget = toPosixPath(path.relative(cwd, targetAbs));
