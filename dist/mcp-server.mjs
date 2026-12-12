@@ -8802,14 +8802,21 @@ var MAX_FILE_BYTES = 2 * 1024 * 1024;
 var SYMBOL_SCAN_CAP = 200;
 var SYMBOL_CAP_NO_DEFS_NOTE = "[note: 200-match cap reached with 0 definitions found \u2014 narrow path/glob to locate definitions]";
 var TEST_PATH_RE = /(?:^|\/)(?:test|tests|__tests__|spec|specs)\/|\.(?:test|spec)\.[^.]+$|(?:^|\/)test_[^/]+\.py$|_test\.go$/i;
+var DOCS_PATH_RE = /(?:^|\/)(?:docs?|documentation)\/|\.(?:md|mdx|markdown|rst|txt)$|(?:^|\/)(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.[^/]+)?$/i;
+var MOCK_GEN_PATH_RE = /(?:^|\/)(?:__mocks__|__fixtures__|mocks|fixtures|generated)\/|\.(?:mock|fixture|gen|generated)\.[^.]+$/i;
 var C_EXTS = /* @__PURE__ */ new Set([".java", ".kt", ".kts", ".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm", ".swift"]);
 var JS_TS_EXTS = /* @__PURE__ */ new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 var STMT_KW_RE = /^(?:return|throw|await|yield|new|delete|typeof|case|else|raise|assert|del|go|defer|package|import|from|export|if|for|while|switch|catch|with)\b/;
 var CTRL_KW_RE = /^(?:if|for|while|switch|catch|with)$/;
+var GENERIC_DEF_RE = /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\s*\*?|class|interface|type|(?:const\s+)?enum|namespace|const|let|var|def|func|pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|mod)|fn|struct|trait|mod)\s+[A-Za-z_$]/;
+var GENERIC_IMPORT_RE = /^(?:import\b|export\s+(?:type\s+)?\{|export\s+\*|from\s+\S+\s+import\b|(?:pub(?:\([^)]*\))?\s+)?use\s+|(?:module\.)?exports\b|#include\b)|\brequire\s*\(/;
+var GENERIC_TYPE_RE = /(?:\b(?:extends|implements|as|impl)\s+[A-Za-z_$]|:\s*[A-Z][A-Za-z0-9_<>[\]|&\s]*|->\s*[A-Za-z_$])/;
 var bLen = (s) => Buffer.byteLength(s, "utf8");
 var escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 var buildSymbolRegexPattern = (sym) => `${/^[A-Za-z0-9_]/.test(sym) ? "\\b" : ""}${escapeRegExp(sym)}${/[A-Za-z0-9_]$/.test(sym) ? "\\b" : ""}`;
 var isTestFilePath = (rel) => TEST_PATH_RE.test(rel);
+var isDocsFilePath = (rel) => DOCS_PATH_RE.test(rel);
+var isMockOrGeneratedPath = (rel) => MOCK_GEN_PATH_RE.test(rel);
 var C_PREPROCESSOR_LINE_RE = /^#\s*(?:include|include_next|define|undef|if|ifdef|ifndef|elif|else|endif|pragma|error|warning|line)\b/;
 var PREPROCESSOR_EXTS = /* @__PURE__ */ new Set([
   ".c",
@@ -8838,12 +8845,264 @@ var PREPROCESSOR_EXTS = /* @__PURE__ */ new Set([
   ".frag"
 ]);
 var isCommentLine = (t, relPath) => {
-  if (t.startsWith("//") || t.startsWith("/*") || t.startsWith("*")) return true;
+  if (t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") || t.startsWith("<!--")) return true;
   if (!t.startsWith("#")) return false;
   if (!C_PREPROCESSOR_LINE_RE.test(t)) return true;
   if (!relPath) return false;
   return !PREPROCESSOR_EXTS.has(path8.posix.extname(relPath.replace(/\\/g, "/")).toLowerCase());
 };
+function classifyFileTier(rel, opts = {}) {
+  if (isDocsFilePath(rel)) return opts.allowDocs ? "source" : "docs";
+  if (!opts.allowTests && (isTestFilePath(rel) || isMockOrGeneratedPath(rel))) return "test";
+  return "source";
+}
+function shouldAllowDocsTier(query) {
+  if (query.fileType && /^(?:md|mdx|markdown|rst|txt)$/i.test(query.fileType.trim().replace(/^\./, ""))) {
+    return true;
+  }
+  if (query.path && /(?:^|[\\/])(?:docs?|documentation)(?:$|[\\/])|\.(?:md|mdx|markdown|rst|txt)$/i.test(query.path)) {
+    return true;
+  }
+  if (query.glob && /(?:^|[/,{])docs?(?:$|[/},])|\.(?:md|mdx|markdown|rst|txt)(?:$|[},])/i.test(query.glob)) {
+    return true;
+  }
+  return false;
+}
+function shouldAllowTestsTier(query) {
+  if (query.path && /(?:^|[\\/])(?:test|tests|__tests__|spec|specs)(?:$|[\\/])|\.(?:test|spec)\.[^.]+$/i.test(query.path)) {
+    return true;
+  }
+  if (query.glob && /(?:test|tests|__tests__|spec|specs)/i.test(query.glob)) {
+    return true;
+  }
+  return false;
+}
+function demoteAndSortFiles(files, opts = {}) {
+  let testFiles = 0;
+  let docsFiles = 0;
+  if (files.length <= 1) {
+    for (const f of files) {
+      const tier = classifyFileTier(f.file, opts);
+      if (tier === "test") testFiles++;
+      else if (tier === "docs") docsFiles++;
+    }
+    return { files, testFiles, docsFiles };
+  }
+  const tierRank = { source: 0, test: 1, docs: 2 };
+  const decorated = files.map((item, idx) => {
+    const tier = classifyFileTier(item.file, opts);
+    if (tier === "test") testFiles++;
+    else if (tier === "docs") docsFiles++;
+    return { item, rank: tierRank[tier], idx };
+  });
+  if (testFiles === 0 && docsFiles === 0) {
+    return { files, testFiles: 0, docsFiles: 0 };
+  }
+  decorated.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+  return { files: decorated.map((d) => d.item), testFiles, docsFiles };
+}
+function getAreaKey(relPosix) {
+  const clean = relPosix.replace(/\\/g, "/").replace(/^\.\//, "");
+  const parts = clean.split("/");
+  if (parts.length <= 1) return "(root)";
+  if (parts.length === 2) return parts[0];
+  return `${parts[0]}/${parts[1]}`;
+}
+var PROSE_DOC_EXTS = /* @__PURE__ */ new Set([".md", ".mdx", ".markdown", ".rst", ".txt"]);
+var isProseDocFile = (rel) => PROSE_DOC_EXTS.has(path8.posix.extname(rel.replace(/\\/g, "/")).toLowerCase());
+function createHitRoleClassifier(needle, caseSensitive, isIdentifierNeedle, symbolPatternOverride) {
+  if (isIdentifierNeedle && needle.trim().length > 0) {
+    const sym = needle.trim();
+    const fl = caseSensitive ? "" : "i";
+    const s = symbolPatternOverride ?? buildSymbolRegexPattern(sym);
+    const symClassify = createSymbolClassifier(sym, caseSensitive, {}, symbolPatternOverride);
+    const callRe = new RegExp(`(?:^|[^A-Za-z0-9_$])${s}\\s*(?:<[^>()]{1,60}>)?\\s*\\(`, fl);
+    const typeRe = new RegExp(
+      `(?:[:<]\\s*(?:readonly\\s+)?${s}(?![A-Za-z0-9_$])|\\b(?:extends|implements|as|impl|instanceof)\\s+${s}(?![A-Za-z0-9_$])|->\\s*${s}(?![A-Za-z0-9_$]))`,
+      fl
+    );
+    return (rel, line) => {
+      const t = line.trim();
+      if (!t || isCommentLine(t, rel) || isProseDocFile(rel)) return "comment";
+      if (GENERIC_IMPORT_RE.test(t)) return "import";
+      const bucket = symClassify(rel, line);
+      if (bucket === "definitions") return "def";
+      if (bucket === "exports/imports") return "import";
+      if (callRe.test(t)) return "call";
+      if (typeRe.test(t)) return "type";
+      return "ident";
+    };
+  }
+  return (rel, line) => {
+    const t = line.trim();
+    if (!t || isCommentLine(t, rel) || isProseDocFile(rel)) return "comment";
+    if (GENERIC_IMPORT_RE.test(t)) return "import";
+    if (GENERIC_DEF_RE.test(t)) return "def";
+    if (/[A-Za-z0-9_$]\s*\(/.test(t)) return "call";
+    if (GENERIC_TYPE_RE.test(t)) return "type";
+    return "ident";
+  };
+}
+function computeFacetSummary(params) {
+  const { files, needle, queryType, caseSensitive, scanTruncated, tierOpts = {}, symbolPatternOverride, scopedPath } = params;
+  const isIdent = queryType === "symbol" || /^[A-Za-z_$][A-Za-z0-9_$]{1,63}$/.test(needle.trim());
+  const classifyRole = createHitRoleClassifier(needle, caseSensitive, isIdent, symbolPatternOverride);
+  const roles = {
+    def: 0,
+    call: 0,
+    import: 0,
+    type: 0,
+    ident: 0,
+    comment: 0
+  };
+  let totalHits = 0;
+  let testHits = 0;
+  let testFiles = 0;
+  let docsHits = 0;
+  let docsFiles = 0;
+  const areaMap = /* @__PURE__ */ new Map();
+  for (const fm of files) {
+    let fileHits = 0;
+    const tier = classifyFileTier(fm.file, tierOpts);
+    for (const line of fm.lines) {
+      if (!line.isMatch) continue;
+      fileHits += 1;
+      totalHits += 1;
+      const role = classifyRole(fm.file, line.text);
+      roles[role] += 1;
+    }
+    if (fileHits === 0) continue;
+    if (tier === "test") {
+      testHits += fileHits;
+      testFiles += 1;
+    } else if (tier === "docs") {
+      docsHits += fileHits;
+      docsFiles += 1;
+    }
+    const area = getAreaKey(fm.file);
+    const cur = areaMap.get(area) ?? { hits: 0, sourceHits: 0 };
+    cur.hits += fileHits;
+    if (tier === "source") cur.sourceHits += fileHits;
+    areaMap.set(area, cur);
+  }
+  const areas = [...areaMap.entries()].map(([area, v]) => ({ area, hits: v.hits, isSource: v.sourceHits > 0 })).sort((a, b) => b.hits - a.hits || (a.area < b.area ? -1 : 1));
+  const nextHints = [];
+  const normScoped = scopedPath ? scopedPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "") : "";
+  const isAlreadyScopedTo = (area) => Boolean(normScoped) && (normScoped === area || normScoped.startsWith(`${area}/`));
+  const topSourceArea = areas.find((a) => a.isSource && a.area !== "(root)" && !isAlreadyScopedTo(a.area)) ?? areas.find((a) => a.area !== "(root)" && !isAlreadyScopedTo(a.area));
+  if (topSourceArea) {
+    nextHints.push(`path:"${topSourceArea.area}"`);
+  }
+  if (queryType === "text" && isIdent) {
+    nextHints.push('type:"symbol"');
+  }
+  nextHints.push('outputMode:"count"');
+  return {
+    totalHits,
+    fileCount: files.length,
+    scanTruncated,
+    roles,
+    testHits,
+    testFiles,
+    docsHits,
+    docsFiles,
+    areas,
+    nextHints
+  };
+}
+function shouldShowFacetHeader(summary) {
+  return summary.fileCount >= 3 && (summary.totalHits >= 12 || summary.scanTruncated);
+}
+function formatFacetHeaderLines(summary) {
+  const roleOrder = ["def", "call", "import", "type", "ident", "comment"];
+  const roleParts = roleOrder.filter((r) => summary.roles[r] > 0).map((r) => `${r} ${summary.roles[r]}`);
+  const demotedParts = [];
+  if (summary.testHits > 0) demotedParts.push(`${summary.testHits} test`);
+  if (summary.docsHits > 0) demotedParts.push(`${summary.docsHits} docs`);
+  const demotedStr = demotedParts.length > 0 ? ` \xB7 demoted: ${demotedParts.join(", ")}` : "";
+  const hitLabel = `${summary.totalHits}${summary.scanTruncated ? "+" : ""} hits`;
+  const roleStr = roleParts.length > 0 ? ` \xB7 ${roleParts.join(" ")}` : "";
+  const facetsLine = `... [facets: ${hitLabel} \xB7 ${summary.fileCount} files${roleStr}${demotedStr}]`;
+  let areasLine;
+  if (summary.areas.length >= 2) {
+    const shown = summary.areas.slice(0, 4).map((a) => `${a.area} (${a.hits})`);
+    const more = summary.areas.length > 4 ? ` \xB7 +${summary.areas.length - 4} more` : "";
+    areasLine = `... [areas: ${shown.join(" \xB7 ")}${more}]`;
+  }
+  const nextLine = summary.nextHints.length > 0 ? `... [next: ${summary.nextHints.join(" | ")}]` : void 0;
+  return { facetsLine, areasLine, nextLine };
+}
+function fitFacetBlock(lines, availChars, availBytes) {
+  const candidates = [];
+  const all = [lines.facetsLine, lines.areasLine, lines.nextLine].filter((x) => Boolean(x));
+  if (all.length === 3) candidates.push(all.join("\n"));
+  if (lines.areasLine) candidates.push(`${lines.facetsLine}
+${lines.areasLine}`);
+  candidates.push(lines.facetsLine);
+  for (const cand of candidates) {
+    if (cand.length <= availChars && bLen(cand) <= availBytes) {
+      return cand;
+    }
+  }
+  return "";
+}
+function splitIdentifierTokens2(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s/\\.*+?^${}()|[\]]/.test(trimmed)) return [];
+  const normalized = trimmed.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").replace(/[_-]+/g, " ");
+  return normalized.split(/\s+/).map((t) => t.toLowerCase()).filter((t) => t.length > 0);
+}
+function buildDiscoveryLadderRungs(params) {
+  const { queryType, pattern, explicitCaseSensitive } = params;
+  const trimmed = pattern.trim();
+  if (!trimmed) return [];
+  const rungs = [];
+  const hasLetters = /[A-Za-z\u00C0-\u024F\u0400-\u04FF]/.test(trimmed);
+  if (explicitCaseSensitive === void 0 && hasLetters) {
+    rungs.push({
+      label: "case-insensitive",
+      detail: trimmed,
+      type: queryType === "symbol" ? "regex" : "text",
+      pattern: queryType === "symbol" ? buildSymbolRegexPattern(trimmed) : trimmed,
+      caseSensitive: false
+    });
+  }
+  if (explicitCaseSensitive !== true) {
+    const tokens = splitIdentifierTokens2(trimmed);
+    if (tokens.length >= 2 && tokens.length <= 6) {
+      const joined = tokens.map(escapeRegExp).join("[_-]?");
+      const wrapped = queryType === "symbol" ? `\\b${joined}\\b` : joined;
+      rungs.push({
+        label: "identifier-split",
+        detail: tokens.join(" / "),
+        type: "regex",
+        pattern: wrapped,
+        caseSensitive: false
+      });
+    }
+  }
+  if (queryType === "symbol" && trimmed.length >= 3 && explicitCaseSensitive !== true) {
+    rungs.push({
+      label: "substring-relax",
+      detail: `*${trimmed}*`,
+      type: "regex",
+      pattern: escapeRegExp(trimmed),
+      caseSensitive: false
+    });
+  } else if (queryType === "text" && /\s/.test(trimmed) && explicitCaseSensitive !== true) {
+    const words = trimmed.split(/\s+/).filter((w) => w.length >= 2);
+    if (words.length >= 2 && words.length <= 5) {
+      rungs.push({
+        label: "token-relax",
+        detail: words.join(" ... "),
+        type: "regex",
+        pattern: words.map(escapeRegExp).join("[^\\n]{0,40}"),
+        caseSensitive: false
+      });
+    }
+  }
+  return rungs;
+}
 async function runWithConcurrency(items, concurrency, worker) {
   if (items.length === 0) return;
   let nextIdx = 0;
@@ -8857,9 +9116,9 @@ async function runWithConcurrency(items, concurrency, worker) {
     })
   );
 }
-function createSymbolClassifier(symbol, caseSensitive = true) {
+function createSymbolClassifier(symbol, caseSensitive = true, tierOpts = {}, symbolPatternOverride) {
   const fl = caseSensitive ? "" : "i";
-  const s = buildSymbolRegexPattern(symbol);
+  const s = symbolPatternOverride ?? buildSymbolRegexPattern(symbol);
   const mod = "(?:public|private|protected|internal|static|final|abstract|sealed|partial|readonly|virtual|override|async|synchronized|inline|constexpr|explicit|extern|friend|get|set)";
   const impExpRe = new RegExp(`^(?:import\\b|export\\s+(?:type\\s+)?\\{|export\\s+\\*|export\\s+default\\s+${s}(?![A-Za-z0-9_$])|from\\s+\\S+\\s+import\\b|(?:pub(?:\\([^)]*\\))?\\s+)?use\\s+|(?:module\\.)?exports(?:\\.[A-Za-z0-9_$]+)?\\s*=)|\\brequire\\s*\\(`, fl);
   const defRes = [
@@ -8878,7 +9137,7 @@ function createSymbolClassifier(symbol, caseSensitive = true) {
   const isCtrl = CTRL_KW_RE.test(symbol);
   return (rel, line) => {
     const t = line.trim();
-    if (!t || isCommentLine(t, rel) || isTestFilePath(rel)) return "tests/comments";
+    if (!t || isCommentLine(t, rel) || classifyFileTier(rel, tierOpts) !== "source") return "tests/comments";
     if (impExpRe.test(t)) return "exports/imports";
     if (defRes.some((re) => re.test(t)) || !isCtrl && bareMethodRe.test(t)) return "definitions";
     if (C_EXTS.has(path8.posix.extname(rel).toLowerCase()) && !STMT_KW_RE.test(t) && cMethodRe.test(t)) return "definitions";
@@ -8913,7 +9172,7 @@ function capBucketedItems(items, maxHits, unit) {
   }
   return { kept, omNonTest, omTest };
 }
-function createBudgetedRenderer(header, items, bucketed, unit, baseOmNonTest, baseOmTest, scanTruncated, budgetExceeded, leadNote, extraFooterNote) {
+function createBudgetedRenderer(header, items, bucketed, unit, baseOmNonTest, baseOmTest, scanTruncated, budgetExceeded, leadNote, extraFooterNote, facetLines, discoveryNote) {
   if (items.length === 0) {
     return { text: `${header}
 ${budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : "(no matches)"}` };
@@ -8941,9 +9200,32 @@ ${budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' 
   };
   const render = (cb, bb) => {
     const bounded = Number.isFinite(cb) || Number.isFinite(bb);
-    const fullHdr = leadNote ? `${header}
-${leadNote}` : header;
-    const hdr = leadNote && bounded && (cb <= fullHdr.length + 24 || bb <= bLen(fullHdr) + 24) ? header : fullHdr;
+    let hdr = header;
+    if (discoveryNote) {
+      const withDisc = `${hdr}
+${discoveryNote}`;
+      if (!bounded || cb > withDisc.length + 32 && bb > bLen(withDisc) + 32) {
+        hdr = withDisc;
+      }
+    }
+    if (facetLines) {
+      const reserveForBody = bounded ? Math.max(260, Math.floor(cb * 0.55)) : 0;
+      const reserveBytes = bounded ? Math.max(260, Math.floor(bb * 0.55)) : 0;
+      const availC = bounded ? cb - hdr.length - 1 - reserveForBody : Infinity;
+      const availB = bounded ? bb - bLen(hdr) - 1 - reserveBytes : Infinity;
+      const facetBlock = availC > 0 && availB > 0 ? fitFacetBlock(facetLines, availC, availB) : "";
+      if (facetBlock) {
+        hdr = `${hdr}
+${facetBlock}`;
+      }
+    }
+    if (leadNote) {
+      const withLead = `${hdr}
+${leadNote}`;
+      if (!bounded || cb > withLead.length + 24 && bb > bLen(withLead) + 24) {
+        hdr = withLead;
+      }
+    }
     const hdrB = bLen(hdr);
     if (bounded && (cb <= hdr.length + 24 || bb <= hdrB + 24)) return null;
     const totalItemHits = items.reduce((a, b) => a + b.hitCount, 0);
@@ -9017,8 +9299,20 @@ ${s}`;
 (no matches)`, customFit: render };
 }
 function buildSymbolSection(params) {
-  const { header, files, symbol, caseSensitive, maxResults, scanTruncated, budgetExceeded = false, formatSnippet: formatSnippet2 } = params;
-  const classify = createSymbolClassifier(symbol, caseSensitive);
+  const {
+    header,
+    files,
+    symbol,
+    caseSensitive,
+    maxResults,
+    scanTruncated,
+    budgetExceeded = false,
+    tierOpts = {},
+    discoveryNote,
+    symbolPatternOverride,
+    formatSnippet: formatSnippet2
+  } = params;
+  const classify = createSymbolClassifier(symbol, caseSensitive, tierOpts, symbolPatternOverride);
   const buckets = { definitions: [], "exports/imports": [], usages: [], "tests/comments": [] };
   let rawMatchCount = 0;
   for (const fm of files) {
@@ -9033,7 +9327,30 @@ function buildSymbolSection(params) {
   const ordered = SYMBOL_BUCKETS.flatMap((b) => buckets[b]);
   const { kept, omNonTest, omTest } = capBucketedItems(ordered, maxResults, "hits");
   const leadNote = buckets.definitions.length === 0 && rawMatchCount > 0 && (rawMatchCount >= SYMBOL_SCAN_CAP || scanTruncated) ? SYMBOL_CAP_NO_DEFS_NOTE : void 0;
-  return createBudgetedRenderer(header, kept, true, "hits", omNonTest, omTest, scanTruncated, budgetExceeded, leadNote);
+  const facetSummary = computeFacetSummary({
+    files,
+    needle: symbol,
+    queryType: "symbol",
+    caseSensitive,
+    scanTruncated,
+    tierOpts,
+    symbolPatternOverride
+  });
+  const facetLines = shouldShowFacetHeader(facetSummary) ? formatFacetHeaderLines(facetSummary) : void 0;
+  return createBudgetedRenderer(
+    header,
+    kept,
+    true,
+    "hits",
+    omNonTest,
+    omTest,
+    scanTruncated,
+    budgetExceeded,
+    leadNote,
+    void 0,
+    facetLines,
+    discoveryNote
+  );
 }
 function findInnermostSymbol(symbols, ln) {
   let best = null;
@@ -9106,10 +9423,12 @@ async function buildEnclosingSection(params) {
     symbolMode,
     scanTruncated,
     budgetExceeded = false,
+    tierOpts = {},
+    discoveryNote,
     maxEnclosingFiles = MAX_ENCLOSING_FILES,
     enclosingConcurrency = MAX_ENCLOSING_CONCURRENCY
   } = params;
-  const classify = symbolMode ? createSymbolClassifier(symbolMode.symbol, symbolMode.caseSensitive) : null;
+  const classify = symbolMode ? createSymbolClassifier(symbolMode.symbol, symbolMode.caseSensitive, tierOpts, symbolMode.symbolPatternOverride) : null;
   const rank = (b) => SYMBOL_BUCKETS.indexOf(b ?? "usages");
   const uniqueFiles = [];
   const seenFiles = /* @__PURE__ */ new Set();
@@ -9189,7 +9508,9 @@ async function buildEnclosingSection(params) {
     scanTruncated,
     budgetExceeded,
     leadNote,
-    enclosingCapNote
+    enclosingCapNote,
+    void 0,
+    discoveryNote
   );
 }
 var EXT_CANDS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".py", ".json"];
@@ -18485,14 +18806,37 @@ function fitShrunkMatchLine(line, maxChars, maxBytes) {
 }
 function formatBudgetedContentSection(params) {
   const {
-    header,
+    header: rawHeader,
     files,
     totalMatches,
     maxResultsTruncated,
     contextLines,
     charBudget,
-    byteBudget
+    byteBudget,
+    discoveryNote,
+    facetLines
   } = params;
+  let header = rawHeader;
+  if (discoveryNote) {
+    const withDisc = `${header}
+${discoveryNote}`;
+    const c = measureCost(withDisc);
+    if (charBudget > c.chars + 48 && byteBudget > c.bytes + 48) {
+      header = withDisc;
+    }
+  }
+  if (facetLines) {
+    const curCost = measureCost(header);
+    const reserveChars = Math.max(260, Math.floor(charBudget * 0.55));
+    const reserveBytes = Math.max(260, Math.floor(byteBudget * 0.55));
+    const availC = charBudget - curCost.chars - 1 - reserveChars;
+    const availB = byteBudget - curCost.bytes - 1 - reserveBytes;
+    const block = availC > 0 && availB > 0 ? fitFacetBlock(facetLines, availC, availB) : "";
+    if (block) {
+      header = `${header}
+${block}`;
+    }
+  }
   const headerCost = measureCost(header);
   if (charBudget <= headerCost.chars + 40 || byteBudget <= headerCost.bytes + 40) {
     return null;
@@ -19126,7 +19470,40 @@ ${out}` };
         maxResults: summaryMode ? requestedMax : Math.max(requestedMax, 200),
         contextLines: 0
       } : query.enclosing && !summaryMode ? { ...query, contextLines: 0 } : query;
-      const res = await runContentSearch(execQuery, searchRoot);
+      let res = await runContentSearch(execQuery, searchRoot);
+      let effectiveCaseSensitive = query.caseSensitive !== false;
+      let discoveryNote;
+      let symbolPatternOverride;
+      if (res.files.length === 0 && !summaryMode && !res.budgetExceeded && !res.permissionDenied && (query.type === "symbol" || query.type === "text")) {
+        const rungs = buildDiscoveryLadderRungs({
+          queryType: query.type,
+          pattern: isSymbol ? symName : query.pattern,
+          explicitCaseSensitive: query.caseSensitive
+        });
+        for (const rung of rungs) {
+          if (getRemainingMs(budget.callDeadline) <= 300) break;
+          const rungQuery = {
+            ...execQuery,
+            type: rung.type,
+            pattern: rung.pattern,
+            caseSensitive: rung.caseSensitive
+          };
+          const cand = await runContentSearch(rungQuery, searchRoot);
+          if (cand.files.length > 0) {
+            res = cand;
+            effectiveCaseSensitive = rung.caseSensitive;
+            discoveryNote = `... [discovery: 0 exact hits -> matched via ${rung.label} (${rung.detail})]`;
+            if (isSymbol && rung.type === "regex") {
+              symbolPatternOverride = rung.label === "substring-relax" ? `[A-Za-z0-9_$]*${rung.pattern}[A-Za-z0-9_$]*` : rung.pattern;
+            }
+            break;
+          }
+        }
+      }
+      const tierOpts = {
+        allowDocs: shouldAllowDocsTier({ ...query, path: effectivePath }),
+        allowTests: shouldAllowTestsTier({ ...query, path: effectivePath })
+      };
       const budgetNote = res.budgetExceeded ? "; scan budget reached \u2014 narrow 'path' or 'glob'" : "";
       const permNote = res.permissionDenied ? PERMISSION_DENIED_WARNING : "";
       if (summaryMode) {
@@ -19148,12 +19525,15 @@ ${body}${footer}${permNote}` };
           ...isSymbol ? {
             symbolMode: {
               symbol: symName,
-              caseSensitive: query.caseSensitive !== false,
-              maxResults: requestedMax
+              caseSensitive: effectiveCaseSensitive,
+              maxResults: requestedMax,
+              symbolPatternOverride
             }
           } : {},
           scanTruncated: res.truncated,
-          budgetExceeded: res.budgetExceeded
+          budgetExceeded: res.budgetExceeded,
+          tierOpts,
+          discoveryNote
         });
         return {
           header,
@@ -19166,10 +19546,13 @@ ${body}${footer}${permNote}` };
           header,
           files: res.files,
           symbol: symName,
-          caseSensitive: query.caseSensitive !== false,
+          caseSensitive: effectiveCaseSensitive,
           maxResults: requestedMax,
           scanTruncated: res.truncated,
           budgetExceeded: res.budgetExceeded,
+          tierOpts,
+          discoveryNote,
+          symbolPatternOverride,
           formatSnippet: formatLineSnippet
         });
         return {
@@ -19178,18 +19561,40 @@ ${body}${footer}${permNote}` };
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote)
         };
       }
-      const formattedBody = res.files.length === 0 && res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : formatFileMatches(res.files, res.totalMatches, res.truncated) + (res.budgetExceeded && res.files.length > 0 ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "");
+      const sortedFiles = res.files.length > 1 ? demoteAndSortFiles(res.files, tierOpts).files : res.files;
+      const facetSummary = sortedFiles.length > 0 ? computeFacetSummary({
+        files: sortedFiles,
+        needle: query.pattern,
+        queryType: query.type,
+        caseSensitive: effectiveCaseSensitive,
+        scanTruncated: res.truncated,
+        tierOpts,
+        scopedPath: effectivePath
+      }) : null;
+      const facetLines = facetSummary && shouldShowFacetHeader(facetSummary) ? formatFacetHeaderLines(facetSummary) : void 0;
+      const prefixLines = [];
+      if (discoveryNote) prefixLines.push(discoveryNote);
+      if (facetLines) {
+        prefixLines.push(facetLines.facetsLine);
+        if (facetLines.areasLine) prefixLines.push(facetLines.areasLine);
+        if (facetLines.nextLine) prefixLines.push(facetLines.nextLine);
+      }
+      const metaPrefix = prefixLines.length > 0 ? `${prefixLines.join("\n")}
+` : "";
+      const formattedBody = sortedFiles.length === 0 && res.budgetExceeded ? "(no matches before scan budget reached \u2014 narrow 'path' or 'glob')" : formatFileMatches(sortedFiles, res.totalMatches, res.truncated) + (res.budgetExceeded && sortedFiles.length > 0 ? "\n... [scan budget reached \u2014 narrow 'path' or 'glob']" : "");
       const text = `${header}
-${formattedBody}${permNote}`;
+${metaPrefix}${formattedBody}${permNote}`;
       return {
         header,
         text,
-        contentResult: res.files.length > 0 ? {
-          files: res.files,
+        contentResult: sortedFiles.length > 0 ? {
+          files: sortedFiles,
           totalMatches: res.totalMatches,
           truncated: res.truncated,
           contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0),
-          ...res.permissionDenied ? { permissionDenied: true } : {}
+          ...res.permissionDenied ? { permissionDenied: true } : {},
+          ...discoveryNote ? { discoveryNote } : {},
+          ...facetLines ? { facetLines } : {}
         } : void 0
       };
     }
@@ -19366,7 +19771,9 @@ async function runBatchSearch(input, options = {}) {
           maxResultsTruncated: ex.contentResult.truncated,
           contextLines: ex.contentResult.contextLines,
           charBudget: reservePerm ? charBudget - permNote.length : charBudget,
-          byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget
+          byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget,
+          discoveryNote: ex.contentResult.discoveryNote,
+          facetLines: ex.contentResult.facetLines
         });
         if (budgeted !== null) return reservePerm ? `${budgeted}${permNote}` : budgeted;
         if (ex.contentResult.contextLines > 0) {

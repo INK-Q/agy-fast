@@ -43,10 +43,18 @@ import {
   storeWorkspaceFileIndex,
 } from "../utils/workspace-cache.js";
 import {
+  buildDiscoveryLadderRungs,
   buildEnclosingSection,
   buildSymbolRegexPattern,
   buildSymbolSection,
+  computeFacetSummary,
+  demoteAndSortFiles,
+  fitFacetBlock,
+  formatFacetHeaderLines,
   runRelatedQuery,
+  shouldAllowDocsTier,
+  shouldAllowTestsTier,
+  shouldShowFacetHeader,
 } from "../utils/smart-search.js";
 import { extractSymbols } from "./outliners/index.js";
 
@@ -2590,16 +2598,40 @@ function formatBudgetedContentSection(params: {
   contextLines: number;
   charBudget: number;
   byteBudget: number;
+  discoveryNote?: string;
+  facetLines?: { facetsLine: string; areasLine?: string; nextLine?: string };
 }): string | null {
   const {
-    header,
+    header: rawHeader,
     files,
     totalMatches,
     maxResultsTruncated,
     contextLines,
     charBudget,
     byteBudget,
+    discoveryNote,
+    facetLines,
   } = params;
+
+  let header = rawHeader;
+  if (discoveryNote) {
+    const withDisc = `${header}\n${discoveryNote}`;
+    const c = measureCost(withDisc);
+    if (charBudget > c.chars + 48 && byteBudget > c.bytes + 48) {
+      header = withDisc;
+    }
+  }
+  if (facetLines) {
+    const curCost = measureCost(header);
+    const reserveChars = Math.max(260, Math.floor(charBudget * 0.55));
+    const reserveBytes = Math.max(260, Math.floor(byteBudget * 0.55));
+    const availC = charBudget - curCost.chars - 1 - reserveChars;
+    const availB = byteBudget - curCost.bytes - 1 - reserveBytes;
+    const block = availC > 0 && availB > 0 ? fitFacetBlock(facetLines, availC, availB) : "";
+    if (block) {
+      header = `${header}\n${block}`;
+    }
+  }
 
   const headerCost = measureCost(header);
   if (charBudget <= headerCost.chars + 40 || byteBudget <= headerCost.bytes + 40) {
@@ -3183,6 +3215,8 @@ interface ExecutedQuerySection {
     truncated: boolean;
     contextLines: number;
     permissionDenied?: boolean;
+    discoveryNote?: string;
+    facetLines?: { facetsLine: string; areasLine?: string; nextLine?: string };
   };
 }
 
@@ -3400,7 +3434,53 @@ async function executeSingleQuery(
         : query.enclosing && !summaryMode
           ? { ...query, contextLines: 0 }
           : query;
-      const res = await runContentSearch(execQuery, searchRoot);
+      let res = await runContentSearch(execQuery, searchRoot);
+      let effectiveCaseSensitive = query.caseSensitive !== false;
+      let discoveryNote: string | undefined;
+      let symbolPatternOverride: string | undefined;
+
+      // Discovery ladder (greeg-inspired): when exact symbol/text content search finds 0 matches,
+      // try bounded relaxation rungs and clearly annotate the matched rung.
+      if (
+        res.files.length === 0 &&
+        !summaryMode &&
+        !res.budgetExceeded &&
+        !res.permissionDenied &&
+        (query.type === "symbol" || query.type === "text")
+      ) {
+        const rungs = buildDiscoveryLadderRungs({
+          queryType: query.type,
+          pattern: isSymbol ? symName : query.pattern,
+          explicitCaseSensitive: query.caseSensitive,
+        });
+        for (const rung of rungs) {
+          if (getRemainingMs(budget.callDeadline) <= 300) break;
+          const rungQuery: SearchQuery = {
+            ...execQuery,
+            type: rung.type,
+            pattern: rung.pattern,
+            caseSensitive: rung.caseSensitive,
+          };
+          const cand = await runContentSearch(rungQuery, searchRoot);
+          if (cand.files.length > 0) {
+            res = cand;
+            effectiveCaseSensitive = rung.caseSensitive;
+            discoveryNote = `... [discovery: 0 exact hits -> matched via ${rung.label} (${rung.detail})]`;
+            if (isSymbol && rung.type === "regex") {
+              symbolPatternOverride =
+                rung.label === "substring-relax"
+                  ? `[A-Za-z0-9_$]*${rung.pattern}[A-Za-z0-9_$]*`
+                  : rung.pattern;
+            }
+            break;
+          }
+        }
+      }
+
+      const tierOpts = {
+        allowDocs: shouldAllowDocsTier({ ...query, path: effectivePath }),
+        allowTests: shouldAllowTestsTier({ ...query, path: effectivePath }),
+      };
       const budgetNote = res.budgetExceeded ? "; scan budget reached — narrow 'path' or 'glob'" : "";
       const permNote = res.permissionDenied ? PERMISSION_DENIED_WARNING : "";
       if (summaryMode) {
@@ -3425,13 +3505,16 @@ async function executeSingleQuery(
             ? {
                 symbolMode: {
                   symbol: symName,
-                  caseSensitive: query.caseSensitive !== false,
+                  caseSensitive: effectiveCaseSensitive,
                   maxResults: requestedMax,
+                  symbolPatternOverride,
                 },
               }
             : {}),
           scanTruncated: res.truncated,
           budgetExceeded: res.budgetExceeded,
+          tierOpts,
+          discoveryNote,
         });
         return {
           header,
@@ -3444,10 +3527,13 @@ async function executeSingleQuery(
           header,
           files: res.files,
           symbol: symName,
-          caseSensitive: query.caseSensitive !== false,
+          caseSensitive: effectiveCaseSensitive,
           maxResults: requestedMax,
           scanTruncated: res.truncated,
           budgetExceeded: res.budgetExceeded,
+          tierOpts,
+          discoveryNote,
+          symbolPatternOverride,
           formatSnippet: formatLineSnippet,
         });
         return {
@@ -3456,25 +3542,55 @@ async function executeSingleQuery(
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote),
         };
       }
+
+      const sortedFiles =
+        res.files.length > 1 ? demoteAndSortFiles(res.files, tierOpts).files : res.files;
+      const facetSummary =
+        sortedFiles.length > 0
+          ? computeFacetSummary({
+              files: sortedFiles,
+              needle: query.pattern,
+              queryType: query.type,
+              caseSensitive: effectiveCaseSensitive,
+              scanTruncated: res.truncated,
+              tierOpts,
+              scopedPath: effectivePath,
+            })
+          : null;
+      const facetLines =
+        facetSummary && shouldShowFacetHeader(facetSummary)
+          ? formatFacetHeaderLines(facetSummary)
+          : undefined;
+      const prefixLines: string[] = [];
+      if (discoveryNote) prefixLines.push(discoveryNote);
+      if (facetLines) {
+        prefixLines.push(facetLines.facetsLine);
+        if (facetLines.areasLine) prefixLines.push(facetLines.areasLine);
+        if (facetLines.nextLine) prefixLines.push(facetLines.nextLine);
+      }
+      const metaPrefix = prefixLines.length > 0 ? `${prefixLines.join("\n")}\n` : "";
+
       const formattedBody =
-        res.files.length === 0 && res.budgetExceeded
+        sortedFiles.length === 0 && res.budgetExceeded
           ? "(no matches before scan budget reached — narrow 'path' or 'glob')"
-          : formatFileMatches(res.files, res.totalMatches, res.truncated) +
-            (res.budgetExceeded && res.files.length > 0
+          : formatFileMatches(sortedFiles, res.totalMatches, res.truncated) +
+            (res.budgetExceeded && sortedFiles.length > 0
               ? "\n... [scan budget reached — narrow 'path' or 'glob']"
               : "");
-      const text = `${header}\n${formattedBody}${permNote}`;
+      const text = `${header}\n${metaPrefix}${formattedBody}${permNote}`;
       return {
         header,
         text,
         contentResult:
-          res.files.length > 0
+          sortedFiles.length > 0
             ? {
-                files: res.files,
+                files: sortedFiles,
                 totalMatches: res.totalMatches,
                 truncated: res.truncated,
                 contextLines: clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0),
                 ...(res.permissionDenied ? { permissionDenied: true } : {}),
+                ...(discoveryNote ? { discoveryNote } : {}),
+                ...(facetLines ? { facetLines } : {}),
               }
             : undefined,
       };
@@ -3724,6 +3840,8 @@ export async function runBatchSearch(
           contextLines: ex.contentResult.contextLines,
           charBudget: reservePerm ? charBudget - permNote.length : charBudget,
           byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget,
+          discoveryNote: ex.contentResult.discoveryNote,
+          facetLines: ex.contentResult.facetLines,
         });
         if (budgeted !== null) return reservePerm ? `${budgeted}${permNote}` : budgeted;
         if (ex.contentResult.contextLines > 0) {
