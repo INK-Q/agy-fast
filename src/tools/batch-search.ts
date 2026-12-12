@@ -3554,6 +3554,7 @@ async function executeSingleQuery(
               caseSensitive: effectiveCaseSensitive,
               scanTruncated: res.truncated,
               tierOpts,
+              scopedPath: effectivePath,
             })
           : null;
       const facetLines =

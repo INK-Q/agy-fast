@@ -8852,7 +8852,7 @@ var isCommentLine = (t, relPath) => {
   return !PREPROCESSOR_EXTS.has(path8.posix.extname(relPath.replace(/\\/g, "/")).toLowerCase());
 };
 function classifyFileTier(rel, opts = {}) {
-  if (!opts.allowDocs && isDocsFilePath(rel)) return "docs";
+  if (isDocsFilePath(rel)) return opts.allowDocs ? "source" : "docs";
   if (!opts.allowTests && (isTestFilePath(rel) || isMockOrGeneratedPath(rel))) return "test";
   return "source";
 }
@@ -8908,6 +8908,8 @@ function getAreaKey(relPosix) {
   if (parts.length === 2) return parts[0];
   return `${parts[0]}/${parts[1]}`;
 }
+var PROSE_DOC_EXTS = /* @__PURE__ */ new Set([".md", ".mdx", ".markdown", ".rst", ".txt"]);
+var isProseDocFile = (rel) => PROSE_DOC_EXTS.has(path8.posix.extname(rel.replace(/\\/g, "/")).toLowerCase());
 function createHitRoleClassifier(needle, caseSensitive, isIdentifierNeedle, symbolPatternOverride) {
   if (isIdentifierNeedle && needle.trim().length > 0) {
     const sym = needle.trim();
@@ -8921,7 +8923,8 @@ function createHitRoleClassifier(needle, caseSensitive, isIdentifierNeedle, symb
     );
     return (rel, line) => {
       const t = line.trim();
-      if (!t || isCommentLine(t, rel) || isDocsFilePath(rel)) return "comment";
+      if (!t || isCommentLine(t, rel) || isProseDocFile(rel)) return "comment";
+      if (GENERIC_IMPORT_RE.test(t)) return "import";
       const bucket = symClassify(rel, line);
       if (bucket === "definitions") return "def";
       if (bucket === "exports/imports") return "import";
@@ -8932,7 +8935,7 @@ function createHitRoleClassifier(needle, caseSensitive, isIdentifierNeedle, symb
   }
   return (rel, line) => {
     const t = line.trim();
-    if (!t || isCommentLine(t, rel) || isDocsFilePath(rel)) return "comment";
+    if (!t || isCommentLine(t, rel) || isProseDocFile(rel)) return "comment";
     if (GENERIC_IMPORT_RE.test(t)) return "import";
     if (GENERIC_DEF_RE.test(t)) return "def";
     if (/[A-Za-z0-9_$]\s*\(/.test(t)) return "call";
@@ -8941,7 +8944,7 @@ function createHitRoleClassifier(needle, caseSensitive, isIdentifierNeedle, symb
   };
 }
 function computeFacetSummary(params) {
-  const { files, needle, queryType, caseSensitive, scanTruncated, tierOpts = {}, symbolPatternOverride } = params;
+  const { files, needle, queryType, caseSensitive, scanTruncated, tierOpts = {}, symbolPatternOverride, scopedPath } = params;
   const isIdent = queryType === "symbol" || /^[A-Za-z_$][A-Za-z0-9_$]{1,63}$/.test(needle.trim());
   const classifyRole = createHitRoleClassifier(needle, caseSensitive, isIdent, symbolPatternOverride);
   const roles = {
@@ -8984,7 +8987,9 @@ function computeFacetSummary(params) {
   }
   const areas = [...areaMap.entries()].map(([area, v]) => ({ area, hits: v.hits, isSource: v.sourceHits > 0 })).sort((a, b) => b.hits - a.hits || (a.area < b.area ? -1 : 1));
   const nextHints = [];
-  const topSourceArea = areas.find((a) => a.isSource && a.area !== "(root)") ?? areas.find((a) => a.area !== "(root)");
+  const normScoped = scopedPath ? scopedPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "") : "";
+  const isAlreadyScopedTo = (area) => Boolean(normScoped) && (normScoped === area || normScoped.startsWith(`${area}/`));
+  const topSourceArea = areas.find((a) => a.isSource && a.area !== "(root)" && !isAlreadyScopedTo(a.area)) ?? areas.find((a) => a.area !== "(root)" && !isAlreadyScopedTo(a.area));
   if (topSourceArea) {
     nextHints.push(`path:"${topSourceArea.area}"`);
   }
@@ -19563,7 +19568,8 @@ ${body}${footer}${permNote}` };
         queryType: query.type,
         caseSensitive: effectiveCaseSensitive,
         scanTruncated: res.truncated,
-        tierOpts
+        tierOpts,
+        scopedPath: effectivePath
       }) : null;
       const facetLines = facetSummary && shouldShowFacetHeader(facetSummary) ? formatFacetHeaderLines(facetSummary) : void 0;
       const prefixLines = [];
