@@ -13,6 +13,7 @@ import {
   type WalkDirEntry,
 } from "./fs-utils.js";
 import {
+  GRAPH_CODE_EXTS,
   computeImportPageRank,
   extractLocalAliasesForSymbols,
   getOrBuildWorkspaceImportGraph,
@@ -64,7 +65,7 @@ function createImpactRoleClassifier(unionPattern: string): (relPath: string, lin
 const bLen = (s: string): number => Buffer.byteLength(s, "utf8");
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 const MAX_DIFF_FILES = 12;
-const MAX_CONE_READ_FILES = 250;
+const MAX_CONE_READ_FILES = 600;
 
 const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/@~^:-]+$/;
 
@@ -411,17 +412,24 @@ export async function runImpactQuery(params: {
       };
     }
 
-    const sourceEntries: ParsedDiffFileHunks[] = [];
+    const codeEntries: ParsedDiffFileHunks[] = [];
+    const otherSourceEntries: ParsedDiffFileHunks[] = [];
     for (const entry of diffEntries) {
       if (isTestFilePath(entry.relFile) || isDocsFilePath(entry.relFile)) {
         diffSkippedTests += 1;
         continue;
       }
-      sourceEntries.push(entry);
+      const ext = path.posix.extname(entry.relFile).toLowerCase();
+      if (GRAPH_CODE_EXTS.has(ext)) {
+        codeEntries.push(entry);
+      } else {
+        otherSourceEntries.push(entry);
+      }
     }
 
+    const prioritizedDiff = [...codeEntries, ...otherSourceEntries];
     const inspectEntries = (
-      sourceEntries.length > 0 ? sourceEntries : diffEntries
+      prioritizedDiff.length > 0 ? prioritizedDiff : diffEntries
     ).slice(0, MAX_DIFF_FILES);
 
     await runWithConcurrency(inspectEntries, 6, async (entry) => {
@@ -500,11 +508,11 @@ export async function runImpactQuery(params: {
       }
     }
 
-    // Prioritize matching tests and cross-package barrel consumers ahead of large internal fan-in
+    // Prioritize matching tests -> direct importers -> barrel-routed consumers
     const coneList = [...coneEntries.entries()]
       .sort(([, a], [, b]) => {
-        const rankA = a.isDirectTest ? 0 : a.viaBarrel ? 1 : 2;
-        const rankB = b.isDirectTest ? 0 : b.viaBarrel ? 1 : 2;
+        const rankA = a.isDirectTest ? 0 : !a.viaBarrel ? 1 : 2;
+        const rankB = b.isDirectTest ? 0 : !b.viaBarrel ? 1 : 2;
         return rankA - rankB;
       })
       .slice(0, MAX_CONE_READ_FILES);
@@ -546,7 +554,7 @@ export async function runImpactQuery(params: {
     };
 
     if (target.symbols.length > 0) {
-      await runWithConcurrency(coneList, 16, async ([relFile, info]) => {
+      await runWithConcurrency(coneList, 24, async ([relFile, info]) => {
         if (isDocsFilePath(relFile)) {
           docsCount += 1;
           return;
@@ -613,8 +621,13 @@ export async function runImpactQuery(params: {
     summaryParts.push(`${filteredUnrelatedBarrel} unrelated cone skipped`);
   }
   if (docsCount > 0) summaryParts.push(`${docsCount} docs`);
-  if (diffTotalChanged > targets.length && diffSkippedTests > 0) {
-    summaryParts.push(`${diffSkippedTests} test/doc edits`);
+  if (diffTotalChanged > targets.length) {
+    const extraOmitted = diffTotalChanged - targets.length;
+    if (diffSkippedTests > 0 && extraOmitted === diffSkippedTests) {
+      summaryParts.push(`${diffSkippedTests} test/doc edits`);
+    } else {
+      summaryParts.push(`+${extraOmitted} more changed files omitted`);
+    }
   }
 
   const metaLines: string[] = [];
@@ -798,7 +811,15 @@ export async function runMapQuery(params: {
     if (entry.isBarrel) {
       const outs = graph.outEdges.get(entry.file) ?? [];
       if (outs.length > 0) {
-        const shown = outs.slice(0, 4).map((o) => path.posix.basename(o));
+        const fmtReExport = (p: string): string => {
+          const base = path.posix.basename(p);
+          if (base.toLowerCase().startsWith("index.")) {
+            const parent = path.posix.basename(path.posix.dirname(p));
+            return parent && parent !== "." ? `${parent}/${base}` : base;
+          }
+          return base;
+        };
+        const shown = outs.slice(0, 4).map(fmtReExport);
         const more = outs.length > 4 ? ` +${outs.length - 4} more` : "";
         sigByFile.set(entry.file, [`re-exports: ${shown.join(", ")}${more}`]);
       }

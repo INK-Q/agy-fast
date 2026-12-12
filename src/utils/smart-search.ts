@@ -8,6 +8,7 @@ import {
   JS_TS_EXTS,
   checkBarrelReExport,
   extractModuleImportRefs,
+  getOrBuildWorkspaceImportGraph,
   getReverseAliasSpecifiers,
   getWarmWorkspaceImportGraph,
   getWorkspaceModuleResolver,
@@ -547,6 +548,11 @@ export async function findLocalImports(
   }
 }
 
+const GENERIC_CONTAINER_DIRS = new Set(["src", "lib", "dist", "app", "pkg", "source"]);
+const PROSE_DOC_EXTS = new Set([".md", ".mdx", ".markdown", ".rst", ".txt"]);
+const isProseDocFile = (rel: string): boolean =>
+  PROSE_DOC_EXTS.has(path.posix.extname(rel.replace(/\\/g, "/")).toLowerCase());
+
 async function findDirectReverseImporters(params: {
   targetAbs: string;
   relTarget: string;
@@ -558,28 +564,40 @@ async function findDirectReverseImporters(params: {
 }): Promise<{ direct: string[]; candidateBarrels: string[] }> {
   const { targetAbs, relTarget, cwd, searchRoot, resolver, searchText, searchRegex } = params;
 
+  const extractFromGraph = (graph: {
+    inEdges: Map<string, string[]>;
+    barrels: Set<string>;
+  }): { direct: string[]; candidateBarrels: string[] } => {
+    const incoming = graph.inEdges.get(relTarget) ?? [];
+    const direct = [...new Set(incoming.filter((f) => f !== relTarget && !isProseDocFile(f)))].sort();
+    const verifiedBarrels = direct.filter((f) => graph.barrels.has(f));
+    const indexBarrels = direct.filter((f) => {
+      if (graph.barrels.has(f)) return false;
+      const ext = path.posix.extname(f).toLowerCase();
+      return JS_TS_EXTS.has(ext) && path.posix.basename(f, ext).toLowerCase() === "index";
+    });
+    return { direct, candidateBarrels: [...verifiedBarrels, ...indexBarrels] };
+  };
+
   const warmGraph = getWarmWorkspaceImportGraph(cwd, searchRoot);
   if (warmGraph && !warmGraph.truncated && !warmGraph.timedOut) {
-    const incoming = warmGraph.inEdges.get(relTarget);
-    if (incoming && incoming.length > 0) {
-      const direct = [...new Set(incoming.filter((f) => f !== relTarget))].sort();
-      const candidateBarrels = direct.filter((f) => {
-        if (warmGraph.barrels.has(f)) return true;
-        const ext = path.posix.extname(f).toLowerCase();
-        return JS_TS_EXTS.has(ext) && path.posix.basename(f, ext).toLowerCase() === "index";
-      });
-      return { direct, candidateBarrels };
-    }
+    const fromWarm = extractFromGraph(warmGraph);
+    if (fromWarm.direct.length > 0) return fromWarm;
   }
 
   const stem = path.posix.basename(relTarget, path.posix.extname(relTarget));
   const parent = path.posix.basename(path.posix.dirname(relTarget));
-  const stemNeedle = (stem === "index" || stem === "__init__") && parent && parent !== "." ? parent : stem;
+  const isIndexFile = stem === "index" || stem === "__init__";
   const aliasSpecs = getReverseAliasSpecifiers(relTarget, resolver);
+  const stemNeedle = isIndexFile
+    ? parent && parent !== "." && (!GENERIC_CONTAINER_DIRS.has(parent.toLowerCase()) || aliasSpecs.length === 0)
+      ? parent
+      : ""
+    : stem;
 
   const needles = new Set<string>();
   if (stemNeedle) needles.add(stemNeedle);
-  for (const spec of aliasSpecs.slice(0, 4)) {
+  for (const spec of aliasSpecs.slice(0, 6)) {
     needles.add(spec);
   }
   if (needles.size === 0) return { direct: [], candidateBarrels: [] };
@@ -595,12 +613,16 @@ async function findDirectReverseImporters(params: {
     targetExt === ".astro";
 
   let searchBatches: Array<{ files: SmartFileMatches[] }>;
+  let totalRawMatchLines = 0;
   if (isQuotedImportTarget && searchRegex) {
     const alt = [...needles].map(escapeRegExp).join("|");
     const importLinePattern = `(?:(?:from|import|require|export)\\b|@import)[^\\n]*['"][^'"]*(?:${alt})[^'"]*['"]`;
     const files = await searchRegex(importLinePattern, searchRoot, 200).catch(
       () => [] as SmartFileMatches[],
     );
+    for (const fm of files) {
+      for (const l of fm.lines) if (l.isMatch) totalRawMatchLines += 1;
+    }
     searchBatches = [{ files }];
   } else {
     searchBatches = await Promise.all(
@@ -610,6 +632,16 @@ async function findDirectReverseImporters(params: {
           .catch(() => ({ files: [] as SmartFileMatches[] })),
       ),
     );
+  }
+
+  if (isQuotedImportTarget && totalRawMatchLines >= 180) {
+    const fullGraph = await getOrBuildWorkspaceImportGraph(cwd, searchRoot, {
+      timeoutMs: 3_500,
+    }).catch(() => null);
+    if (fullGraph && !fullGraph.truncated && !fullGraph.timedOut) {
+      const fromGraph = extractFromGraph(fullGraph);
+      if (fromGraph.direct.length > 0) return fromGraph;
+    }
   }
 
   const mergedByFile = new Map<string, SmartSearchLine[]>();
@@ -647,7 +679,7 @@ async function findDirectReverseImporters(params: {
     if (!isInsideDir(pkg.dirAbs, targetAbs)) continue;
     if (pkg.mainRel && pkg.mainRel !== relTarget) seedBarrels.add(pkg.mainRel);
     for (const exp of pkg.exports) {
-      if (!exp.hasWildcard && exp.subpath === ".") {
+      if (!exp.hasWildcard) {
         const expAbs = path.resolve(pkg.dirAbs, exp.targetTemplate);
         if (isInsideDir(cwd, expAbs)) {
           const expRel = toPosixPath(path.relative(cwd, expAbs));
@@ -665,6 +697,7 @@ async function findDirectReverseImporters(params: {
   });
 
   await runWithConcurrency([...mergedByFile.entries()], 16, async ([relFile, lines]) => {
+    if (isProseDocFile(relFile)) return;
     const fmAbs = path.resolve(cwd, relFile);
     const fromDir = path.dirname(fmAbs);
     const fmExt = path.posix.extname(relFile).toLowerCase();

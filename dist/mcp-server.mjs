@@ -10448,40 +10448,51 @@ async function findLocalImports(targetAbs, cwd, resolver) {
     return [];
   }
 }
+var GENERIC_CONTAINER_DIRS = /* @__PURE__ */ new Set(["src", "lib", "dist", "app", "pkg", "source"]);
+var PROSE_DOC_EXTS = /* @__PURE__ */ new Set([".md", ".mdx", ".markdown", ".rst", ".txt"]);
+var isProseDocFile = (rel) => PROSE_DOC_EXTS.has(path9.posix.extname(rel.replace(/\\/g, "/")).toLowerCase());
 async function findDirectReverseImporters(params) {
   const { targetAbs, relTarget, cwd, searchRoot, resolver, searchText, searchRegex } = params;
+  const extractFromGraph = (graph) => {
+    const incoming = graph.inEdges.get(relTarget) ?? [];
+    const direct = [...new Set(incoming.filter((f) => f !== relTarget && !isProseDocFile(f)))].sort();
+    const verifiedBarrels = direct.filter((f) => graph.barrels.has(f));
+    const indexBarrels2 = direct.filter((f) => {
+      if (graph.barrels.has(f)) return false;
+      const ext = path9.posix.extname(f).toLowerCase();
+      return JS_TS_EXTS.has(ext) && path9.posix.basename(f, ext).toLowerCase() === "index";
+    });
+    return { direct, candidateBarrels: [...verifiedBarrels, ...indexBarrels2] };
+  };
   const warmGraph = getWarmWorkspaceImportGraph(cwd, searchRoot);
   if (warmGraph && !warmGraph.truncated && !warmGraph.timedOut) {
-    const incoming = warmGraph.inEdges.get(relTarget);
-    if (incoming && incoming.length > 0) {
-      const direct = [...new Set(incoming.filter((f) => f !== relTarget))].sort();
-      const candidateBarrels = direct.filter((f) => {
-        if (warmGraph.barrels.has(f)) return true;
-        const ext = path9.posix.extname(f).toLowerCase();
-        return JS_TS_EXTS.has(ext) && path9.posix.basename(f, ext).toLowerCase() === "index";
-      });
-      return { direct, candidateBarrels };
-    }
+    const fromWarm = extractFromGraph(warmGraph);
+    if (fromWarm.direct.length > 0) return fromWarm;
   }
   const stem = path9.posix.basename(relTarget, path9.posix.extname(relTarget));
   const parent = path9.posix.basename(path9.posix.dirname(relTarget));
-  const stemNeedle = (stem === "index" || stem === "__init__") && parent && parent !== "." ? parent : stem;
+  const isIndexFile = stem === "index" || stem === "__init__";
   const aliasSpecs = getReverseAliasSpecifiers(relTarget, resolver);
+  const stemNeedle = isIndexFile ? parent && parent !== "." && (!GENERIC_CONTAINER_DIRS.has(parent.toLowerCase()) || aliasSpecs.length === 0) ? parent : "" : stem;
   const needles = /* @__PURE__ */ new Set();
   if (stemNeedle) needles.add(stemNeedle);
-  for (const spec of aliasSpecs.slice(0, 4)) {
+  for (const spec of aliasSpecs.slice(0, 6)) {
     needles.add(spec);
   }
   if (needles.size === 0) return { direct: [], candidateBarrels: [] };
   const targetExt = path9.posix.extname(relTarget).toLowerCase();
   const isQuotedImportTarget = JS_TS_EXTS.has(targetExt) || targetExt === ".json" || targetExt === ".css" || targetExt === ".scss" || targetExt === ".vue" || targetExt === ".svelte" || targetExt === ".astro";
   let searchBatches;
+  let totalRawMatchLines = 0;
   if (isQuotedImportTarget && searchRegex) {
     const alt = [...needles].map(escapeRegExp).join("|");
     const importLinePattern = `(?:(?:from|import|require|export)\\b|@import)[^\\n]*['"][^'"]*(?:${alt})[^'"]*['"]`;
     const files = await searchRegex(importLinePattern, searchRoot, 200).catch(
       () => []
     );
+    for (const fm of files) {
+      for (const l of fm.lines) if (l.isMatch) totalRawMatchLines += 1;
+    }
     searchBatches = [{ files }];
   } else {
     searchBatches = await Promise.all(
@@ -10489,6 +10500,15 @@ async function findDirectReverseImporters(params) {
         (needle) => searchText(needle, searchRoot, 200).then((files) => ({ files })).catch(() => ({ files: [] }))
       )
     );
+  }
+  if (isQuotedImportTarget && totalRawMatchLines >= 180) {
+    const fullGraph = await getOrBuildWorkspaceImportGraph(cwd, searchRoot, {
+      timeoutMs: 3500
+    }).catch(() => null);
+    if (fullGraph && !fullGraph.truncated && !fullGraph.timedOut) {
+      const fromGraph = extractFromGraph(fullGraph);
+      if (fromGraph.direct.length > 0) return fromGraph;
+    }
   }
   const mergedByFile = /* @__PURE__ */ new Map();
   for (const batch of searchBatches) {
@@ -10521,7 +10541,7 @@ async function findDirectReverseImporters(params) {
     if (!isInsideDir2(pkg.dirAbs, targetAbs)) continue;
     if (pkg.mainRel && pkg.mainRel !== relTarget) seedBarrels.add(pkg.mainRel);
     for (const exp of pkg.exports) {
-      if (!exp.hasWildcard && exp.subpath === ".") {
+      if (!exp.hasWildcard) {
         const expAbs = path9.resolve(pkg.dirAbs, exp.targetTemplate);
         if (isInsideDir2(cwd, expAbs)) {
           const expRel = toPosixPath(path9.relative(cwd, expAbs));
@@ -10538,6 +10558,7 @@ async function findDirectReverseImporters(params) {
     }
   });
   await runWithConcurrency([...mergedByFile.entries()], 16, async ([relFile, lines]) => {
+    if (isProseDocFile(relFile)) return;
     const fmAbs = path9.resolve(cwd, relFile);
     const fromDir = path9.dirname(fmAbs);
     const fmExt = path9.posix.extname(relFile).toLowerCase();
@@ -17769,7 +17790,7 @@ function createImpactRoleClassifier(unionPattern) {
 var bLen2 = (s) => Buffer.byteLength(s, "utf8");
 var MAX_READ_BYTES = 2 * 1024 * 1024;
 var MAX_DIFF_FILES = 12;
-var MAX_CONE_READ_FILES = 250;
+var MAX_CONE_READ_FILES = 600;
 var SAFE_GIT_REF_RE = /^[A-Za-z0-9._/@~^:-]+$/;
 async function runWithConcurrency2(items, concurrency, worker) {
   if (items.length === 0) return;
@@ -18027,15 +18048,22 @@ async function runImpactQuery(params) {
 ... [impact (${modeLabel}): 0 changed files \u2014 working tree is clean relative to ${trimmed}]`
       };
     }
-    const sourceEntries = [];
+    const codeEntries = [];
+    const otherSourceEntries = [];
     for (const entry of diffEntries) {
       if (isTestFilePath(entry.relFile) || isDocsFilePath(entry.relFile)) {
         diffSkippedTests += 1;
         continue;
       }
-      sourceEntries.push(entry);
+      const ext = path12.posix.extname(entry.relFile).toLowerCase();
+      if (GRAPH_CODE_EXTS.has(ext)) {
+        codeEntries.push(entry);
+      } else {
+        otherSourceEntries.push(entry);
+      }
     }
-    const inspectEntries = (sourceEntries.length > 0 ? sourceEntries : diffEntries).slice(0, MAX_DIFF_FILES);
+    const prioritizedDiff = [...codeEntries, ...otherSourceEntries];
+    const inspectEntries = (prioritizedDiff.length > 0 ? prioritizedDiff : diffEntries).slice(0, MAX_DIFF_FILES);
     await runWithConcurrency2(inspectEntries, 6, async (entry) => {
       const absFile = path12.resolve(cwd, entry.relFile);
       if (!isInsideDir2(cwd, absFile)) return;
@@ -18107,8 +18135,8 @@ async function runImpactQuery(params) {
       }
     }
     const coneList = [...coneEntries.entries()].sort(([, a], [, b]) => {
-      const rankA = a.isDirectTest ? 0 : a.viaBarrel ? 1 : 2;
-      const rankB = b.isDirectTest ? 0 : b.viaBarrel ? 1 : 2;
+      const rankA = a.isDirectTest ? 0 : !a.viaBarrel ? 1 : 2;
+      const rankB = b.isDirectTest ? 0 : !b.viaBarrel ? 1 : 2;
       return rankA - rankB;
     }).slice(0, MAX_CONE_READ_FILES);
     const recordHit = (relFile, info, scan) => {
@@ -18143,7 +18171,7 @@ async function runImpactQuery(params) {
       }
     };
     if (target.symbols.length > 0) {
-      await runWithConcurrency2(coneList, 16, async ([relFile, info]) => {
+      await runWithConcurrency2(coneList, 24, async ([relFile, info]) => {
         if (isDocsFilePath(relFile)) {
           docsCount += 1;
           return;
@@ -18197,8 +18225,13 @@ async function runImpactQuery(params) {
     summaryParts.push(`${filteredUnrelatedBarrel} unrelated cone skipped`);
   }
   if (docsCount > 0) summaryParts.push(`${docsCount} docs`);
-  if (diffTotalChanged > targets.length && diffSkippedTests > 0) {
-    summaryParts.push(`${diffSkippedTests} test/doc edits`);
+  if (diffTotalChanged > targets.length) {
+    const extraOmitted = diffTotalChanged - targets.length;
+    if (diffSkippedTests > 0 && extraOmitted === diffSkippedTests) {
+      summaryParts.push(`${diffSkippedTests} test/doc edits`);
+    } else {
+      summaryParts.push(`+${extraOmitted} more changed files omitted`);
+    }
   }
   const metaLines = [];
   if (targets.length === 1) {
@@ -18332,7 +18365,15 @@ ${lines.join("\n")}${footer}` };
     if (entry.isBarrel) {
       const outs = graph.outEdges.get(entry.file) ?? [];
       if (outs.length > 0) {
-        const shown = outs.slice(0, 4).map((o) => path12.posix.basename(o));
+        const fmtReExport = (p) => {
+          const base = path12.posix.basename(p);
+          if (base.toLowerCase().startsWith("index.")) {
+            const parent = path12.posix.basename(path12.posix.dirname(p));
+            return parent && parent !== "." ? `${parent}/${base}` : base;
+          }
+          return base;
+        };
+        const shown = outs.slice(0, 4).map(fmtReExport);
         const more = outs.length > 4 ? ` +${outs.length - 4} more` : "";
         sigByFile.set(entry.file, [`re-exports: ${shown.join(", ")}${more}`]);
       }
