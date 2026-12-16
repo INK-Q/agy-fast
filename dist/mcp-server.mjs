@@ -3,11 +3,11 @@
 
 
 // src/cli-runner.ts
-import { promises as fs16 } from "node:fs";
+import { promises as fs15 } from "node:fs";
 
 // src/tools/apply-edits.ts
 import { isUtf8 } from "node:buffer";
-import { promises as fs9 } from "node:fs";
+import { promises as fs8 } from "node:fs";
 import path9 from "node:path";
 
 // src/utils/arg-validation.ts
@@ -6007,7 +6007,7 @@ async function isRipgrepAvailable() {
 }
 
 // src/utils/path-suggest.ts
-import { promises as fs7 } from "node:fs";
+import { promises as fs6 } from "node:fs";
 import path7 from "node:path";
 
 // src/utils/fuzzy-match.ts
@@ -6161,11 +6161,11 @@ function rankFuzzyPaths(query, candidates, maxResults) {
 }
 
 // src/utils/workspace-cache.ts
-import { promises as fs6 } from "node:fs";
+import { promises as fs5 } from "node:fs";
 import path6 from "node:path";
 
 // src/utils/fff-search.ts
-import { existsSync, promises as fs5 } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path5 from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -6264,6 +6264,13 @@ function normalizeFffRoot(rootDir) {
   const resolved = path5.normalize(path5.resolve(rootDir));
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
+function resolveRealRootSync(root) {
+  try {
+    return normalizeFffRoot(realpathSync(root));
+  } catch {
+    return null;
+  }
+}
 function destroyFinder(finder) {
   try {
     if (!finder.isDestroyed) finder.destroy();
@@ -6338,8 +6345,9 @@ function acquireLease(root, waitForReadyMs) {
   }
   const generation = cacheGeneration;
   const writeEpoch = rootWriteEpoch.get(root) ?? 0;
-  const creation = createFinder(root, generation, writeEpoch, waitForReadyMs);
-  const record = { waiters: 1, promise: creation };
+  const realRoot = resolveRealRootSync(root);
+  const creation = createFinder(root, generation, writeEpoch, waitForReadyMs, realRoot);
+  const record = { waiters: 1, promise: creation, realRoot };
   pendingCreations.set(root, record);
   const clearRecord = () => {
     if (pendingCreations.get(root) === record) pendingCreations.delete(root);
@@ -6377,7 +6385,7 @@ async function awaitIndexReady(finder, timeoutMs) {
     return { ok: false, error: errorMessage(err) };
   }
 }
-async function createFinder(root, generation, writeEpoch, waitForReadyMs) {
+async function createFinder(root, generation, writeEpoch, waitForReadyMs, realRoot) {
   const specifier = resolveFffModuleSpecifier();
   let sdk;
   try {
@@ -6398,10 +6406,6 @@ async function createFinder(root, generation, writeEpoch, waitForReadyMs) {
     return { ok: false, error: `fff FileFinder.create() failed for ${root}: ${created.error}` };
   }
   const finder = created.value;
-  const realRoot = await fs5.realpath(root).then(
-    (real) => normalizeFffRoot(real),
-    () => null
-  );
   const readyTimeoutMs = Math.max(1, Math.min(INDEX_READY_TIMEOUT_MS, waitForReadyMs));
   const readiness = await awaitIndexReady(finder, readyTimeoutMs);
   if (generation !== cacheGeneration) {
@@ -6438,8 +6442,8 @@ function invalidateFffRootsForPaths(absPaths, dirtyMs = FFF_WRITE_DIRTY_MS) {
   for (const [root, entry] of finderCache) {
     if (isUnderAnyTarget(root, entry.realRoot)) hits.push(root);
   }
-  for (const root of pendingCreations.keys()) {
-    if (!hits.includes(root) && isUnderAnyTarget(root, null)) hits.push(root);
+  for (const [root, record] of pendingCreations) {
+    if (!hits.includes(root) && isUnderAnyTarget(root, record.realRoot)) hits.push(root);
   }
   if (hits.length === 0) return;
   const expiresAt = Date.now() + Math.max(0, dirtyMs);
@@ -6506,7 +6510,7 @@ function statMatchesOutline(stat, entry) {
 }
 async function isStableOutlineRead(absPath, before, bytesRead) {
   if (bytesRead !== before.size) return false;
-  const after = await fs6.stat(absPath).catch(() => null);
+  const after = await fs5.stat(absPath).catch(() => null);
   return Boolean(after?.isFile() && statMatchesOutline(after, before));
 }
 function getCachedOutline(absPath, stat) {
@@ -6637,8 +6641,8 @@ async function getOrBuildWorkspaceFileIndex(rootDir, options = {}) {
   const promise = (async () => {
     try {
       const [st, realRootDir] = await Promise.all([
-        fs6.stat(resolvedRoot),
-        fs6.realpath(resolvedRoot).catch(() => resolvedRoot)
+        fs5.stat(resolvedRoot),
+        fs5.realpath(resolvedRoot).catch(() => resolvedRoot)
       ]);
       if (!st.isDirectory()) {
         return {
@@ -6883,11 +6887,11 @@ function isGitInternalRel(relPosix) {
 }
 async function resolveSafeSymlinkCandidate(absEntryPath, realCwd, allowDirs) {
   try {
-    const realEntry = await fs7.realpath(absEntryPath);
+    const realEntry = await fs6.realpath(absEntryPath);
     if (!isWithinResolvedDir(realCwd, realEntry)) return false;
     const realRelPosix = toPosixPath(path7.relative(realCwd, realEntry));
     if (!realRelPosix || isGitInternalRel(realRelPosix)) return false;
-    const st = await fs7.stat(realEntry);
+    const st = await fs6.stat(realEntry);
     if (st.isDirectory()) {
       return allowDirs && !DEFAULT_IGNORE_DIRS.has(path7.basename(realEntry));
     }
@@ -6901,8 +6905,8 @@ async function resolveNearestAncestorRealpath(startDir, resolvedCwd) {
   let exact = true;
   while (isSameOrWithinResolvedDir(resolvedCwd, cur)) {
     try {
-      const rp = await fs7.realpath(cur);
-      const st = await fs7.stat(rp);
+      const rp = await fs6.realpath(cur);
+      const st = await fs6.stat(rp);
       if (!st.isDirectory()) return null;
       return { exactExists: exact, realPath: rp };
     } catch (err) {
@@ -6937,7 +6941,7 @@ async function suggestSimilarPaths(absTargetPath, baseCwd, options = {}) {
   const includeHidden = targetBase.startsWith(".") || relPosix.split("/").some((seg) => seg.startsWith(".") && seg !== ".agents");
   let realCwd;
   try {
-    realCwd = await fs7.realpath(resolvedCwd);
+    realCwd = await fs6.realpath(resolvedCwd);
   } catch {
     return [];
   }
@@ -6950,7 +6954,7 @@ async function suggestSimilarPaths(absTargetPath, baseCwd, options = {}) {
   if (ancestorInfo?.exactExists) {
     try {
       const realParent = ancestorInfo.realPath;
-      const entries = await fs7.readdir(realParent, { withFileTypes: true });
+      const entries = await fs6.readdir(realParent, { withFileTypes: true });
       const rawParentRel = toPosixPath(relativePreservingTargetCase(resolvedCwd, parentDir));
       const realParentRel = isSameOrWithinResolvedDir(realCwd, realParent) ? toPosixPath(relativePreservingTargetCase(realCwd, realParent)) : rawParentRel;
       const parentRel = normPathKey(rawParentRel) === normPathKey(realParentRel) ? realParentRel : rawParentRel;
@@ -7064,7 +7068,7 @@ async function formatDidYouMeanSuffix(absTargetPath, baseCwd, options) {
 
 // src/utils/spill.ts
 import crypto from "node:crypto";
-import fs8 from "node:fs";
+import fs7 from "node:fs";
 import os3 from "node:os";
 import path8 from "node:path";
 var SPILL_MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -7201,7 +7205,7 @@ function isOwnedByCurrentUser(st, platform) {
 }
 function verifyRealDir(dirPath, platform, checkOwner) {
   try {
-    const st = fs8.lstatSync(dirPath);
+    const st = fs7.lstatSync(dirPath);
     if (st.isSymbolicLink() || !st.isDirectory()) return false;
     if (checkOwner && !isOwnedByCurrentUser(st, platform)) return false;
     return true;
@@ -7215,7 +7219,7 @@ function readSafeSpillFlagFromCacheDir(cacheDir, strictDirs, platform) {
   }
   let realCacheDir;
   try {
-    realCacheDir = fs8.realpathSync(cacheDir);
+    realCacheDir = fs7.realpathSync(cacheDir);
   } catch {
     return null;
   }
@@ -7223,7 +7227,7 @@ function readSafeSpillFlagFromCacheDir(cacheDir, strictDirs, platform) {
   const configPath = path8.join(realCacheDir, "config.json");
   let st;
   try {
-    st = fs8.lstatSync(configPath);
+    st = fs7.lstatSync(configPath);
   } catch {
     return null;
   }
@@ -7233,9 +7237,9 @@ function readSafeSpillFlagFromCacheDir(cacheDir, strictDirs, platform) {
   if (st.size > SPILL_CONFIG_MAX_BYTES) return null;
   let fd;
   try {
-    const noFollow = platform !== "win32" && typeof fs8.constants.O_NOFOLLOW === "number" ? fs8.constants.O_NOFOLLOW : 0;
-    fd = fs8.openSync(configPath, fs8.constants.O_RDONLY | noFollow);
-    const fdStat = fs8.fstatSync(fd);
+    const noFollow = platform !== "win32" && typeof fs7.constants.O_NOFOLLOW === "number" ? fs7.constants.O_NOFOLLOW : 0;
+    fd = fs7.openSync(configPath, fs7.constants.O_RDONLY | noFollow);
+    const fdStat = fs7.fstatSync(fd);
     if (!fdStat.isFile() || !isOwnedByCurrentUser(fdStat, platform) || fdStat.size > SPILL_CONFIG_MAX_BYTES) {
       return null;
     }
@@ -7243,7 +7247,7 @@ function readSafeSpillFlagFromCacheDir(cacheDir, strictDirs, platform) {
     const scratch = Buffer.allocUnsafe(4096);
     let total = 0;
     while (true) {
-      const n = fs8.readSync(fd, scratch, 0, scratch.length, null);
+      const n = fs7.readSync(fd, scratch, 0, scratch.length, null);
       if (n <= 0) break;
       total += n;
       if (total > SPILL_CONFIG_MAX_BYTES) return null;
@@ -7260,7 +7264,7 @@ function readSafeSpillFlagFromCacheDir(cacheDir, strictDirs, platform) {
   } finally {
     if (fd !== void 0) {
       try {
-        fs8.closeSync(fd);
+        fs7.closeSync(fd);
       } catch {
       }
     }
@@ -7300,7 +7304,7 @@ function ensureSafeSpillDir(paths, platform) {
   const strictSet = new Set(strictDirs);
   for (const dir of strictDirs) {
     try {
-      const st = fs8.lstatSync(dir);
+      const st = fs7.lstatSync(dir);
       if (st.isSymbolicLink() || !st.isDirectory()) return null;
       if (!isOwnedByCurrentUser(st, platform)) return null;
     } catch (err) {
@@ -7312,13 +7316,13 @@ function ensureSafeSpillDir(paths, platform) {
   let cur = spillDir;
   while (true) {
     try {
-      const st = fs8.lstatSync(cur);
+      const st = fs7.lstatSync(cur);
       if (strictSet.has(cur)) {
         if (st.isSymbolicLink() || !st.isDirectory() || !isOwnedByCurrentUser(st, platform)) {
           return null;
         }
       } else {
-        const resolvedStat = fs8.statSync(cur);
+        const resolvedStat = fs7.statSync(cur);
         if (!resolvedStat.isDirectory()) return null;
       }
       break;
@@ -7334,7 +7338,7 @@ function ensureSafeSpillDir(paths, platform) {
   for (let i = missing.length - 1; i >= 0; i--) {
     const dir = missing[i];
     try {
-      fs8.mkdirSync(dir, { mode: 448 });
+      fs7.mkdirSync(dir, { mode: 448 });
     } catch (err) {
       const code = err?.code;
       if (code !== "EEXIST") return null;
@@ -7342,7 +7346,7 @@ function ensureSafeSpillDir(paths, platform) {
     if (!verifyRealDir(dir, platform, true)) return null;
     if (platform !== "win32") {
       try {
-        fs8.chmodSync(dir, 448);
+        fs7.chmodSync(dir, 448);
       } catch {
         return null;
       }
@@ -7353,14 +7357,14 @@ function ensureSafeSpillDir(paths, platform) {
   }
   if (platform !== "win32") {
     try {
-      fs8.chmodSync(spillDir, 448);
+      fs7.chmodSync(spillDir, 448);
     } catch {
       return null;
     }
   }
   try {
-    const realCache = fs8.realpathSync(cacheDir);
-    const realSpill = fs8.realpathSync(spillDir);
+    const realCache = fs7.realpathSync(cacheDir);
+    const realSpill = fs7.realpathSync(spillDir);
     if (path8.dirname(realSpill) !== realCache || path8.basename(realSpill) !== "spills") {
       return null;
     }
@@ -7372,7 +7376,7 @@ function ensureSafeSpillDir(paths, platform) {
 }
 function rotateSpillFiles(spillDir, keepFileName, nowMs = Date.now(), maxFiles = SPILL_MAX_FILES, ttlMs = SPILL_TTL_MS) {
   try {
-    const names = fs8.readdirSync(spillDir);
+    const names = fs7.readdirSync(spillDir);
     const cutoffMs = nowMs - ttlMs;
     const survivors = [];
     for (const name of names) {
@@ -7380,14 +7384,14 @@ function rotateSpillFiles(spillDir, keepFileName, nowMs = Date.now(), maxFiles =
       const fullPath = path8.join(spillDir, name);
       let st;
       try {
-        st = fs8.lstatSync(fullPath);
+        st = fs7.lstatSync(fullPath);
       } catch {
         continue;
       }
       if (st.isSymbolicLink() || !st.isFile()) continue;
       if (name !== keepFileName && st.mtimeMs < cutoffMs) {
         try {
-          fs8.unlinkSync(fullPath);
+          fs7.unlinkSync(fullPath);
         } catch {
         }
         continue;
@@ -7406,7 +7410,7 @@ function rotateSpillFiles(spillDir, keepFileName, nowMs = Date.now(), maxFiles =
       const target = survivors[i];
       if (target.name === keepFileName) continue;
       try {
-        fs8.unlinkSync(target.fullPath);
+        fs7.unlinkSync(target.fullPath);
       } catch {
       }
     }
@@ -7424,24 +7428,24 @@ function writeExclusiveSpillFile(realSpillDir, tool, timestampMs, initialRandomH
     const realTarget = path8.join(realSpillDir, fileName);
     let fd;
     try {
-      fd = fs8.openSync(realTarget, "wx", 384);
-      fs8.writeFileSync(fd, payload, "utf8");
+      fd = fs7.openSync(realTarget, "wx", 384);
+      fs7.writeFileSync(fd, payload, "utf8");
       if (platform !== "win32") {
-        fs8.fchmodSync(fd, 384);
+        fs7.fchmodSync(fd, 384);
       }
-      fs8.closeSync(fd);
+      fs7.closeSync(fd);
       fd = void 0;
       return fileName;
     } catch (err) {
       const code = err?.code;
       if (fd !== void 0) {
         try {
-          fs8.closeSync(fd);
+          fs7.closeSync(fd);
         } catch {
         }
         fd = void 0;
         try {
-          fs8.unlinkSync(realTarget);
+          fs7.unlinkSync(realTarget);
         } catch {
         }
       }
@@ -7450,7 +7454,7 @@ function writeExclusiveSpillFile(realSpillDir, tool, timestampMs, initialRandomH
     } finally {
       if (fd !== void 0) {
         try {
-          fs8.closeSync(fd);
+          fs7.closeSync(fd);
         } catch {
         }
       }
@@ -8326,7 +8330,7 @@ function countLines(text) {
 }
 var OVERWRITE_HEADER_PEEK_BYTES = 8192;
 async function readFileHeaderBytes(filePath, maxBytes = OVERWRITE_HEADER_PEEK_BYTES) {
-  const fh = await fs9.open(filePath, "r");
+  const fh = await fs8.open(filePath, "r");
   try {
     const buf = Buffer.allocUnsafe(maxBytes);
     const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
@@ -8353,7 +8357,7 @@ async function readOverwriteOriginal(writeTargetPath, size, relPath) {
       return { ok: false, error: nonTextErr2 };
     }
   }
-  const buffer = await fs9.readFile(writeTargetPath);
+  const buffer = await fs8.readFile(writeTargetPath);
   const nonTextErr = classifyNonTextOverwriteBuffer(buffer, relPath);
   if (nonTextErr) {
     return { ok: false, error: nonTextErr };
@@ -8401,7 +8405,7 @@ function isOutsideCwdWriteAllowed(env = process.env) {
 }
 async function canonicalizeTargetPath(absPath) {
   try {
-    return await fs9.realpath(absPath);
+    return await fs8.realpath(absPath);
   } catch {
     const trailingSegments = [];
     let current = absPath;
@@ -8413,7 +8417,7 @@ async function canonicalizeTargetPath(absPath) {
       trailingSegments.push(path9.basename(current));
       current = parent;
       try {
-        const realAncestor = await fs9.realpath(current);
+        const realAncestor = await fs8.realpath(current);
         return path9.join(realAncestor, ...trailingSegments.reverse());
       } catch {
       }
@@ -8425,7 +8429,7 @@ async function findMissingAncestorDirs(dir) {
   let current = path9.resolve(dir);
   while (true) {
     try {
-      await fs9.lstat(current);
+      await fs8.lstat(current);
       break;
     } catch (err) {
       if (err?.code !== "ENOENT") {
@@ -8451,17 +8455,17 @@ async function commitPlannedWrites(plans) {
     for (const plan of plans) {
       if (plan.isNoOp) continue;
       const target = plan.writeTargetPath;
-      const current = await fs9.lstat(target).catch((err) => {
+      const current = await fs8.lstat(target).catch((err) => {
         if (err.code === "ENOENT") return null;
         throw err;
       });
       let matches = false;
       if (plan.originalSymlinkTarget !== null && plan.originalSymlinkTarget !== void 0) {
-        matches = current?.isSymbolicLink() === true && await fs9.readlink(target) === plan.originalSymlinkTarget;
+        matches = current?.isSymbolicLink() === true && await fs8.readlink(target) === plan.originalSymlinkTarget;
       } else if (!plan.existed) {
         matches = current === null;
       } else if (current?.isFile() && plan.originalBuffer !== null) {
-        matches = current.size === plan.originalBuffer.length && (await fs9.readFile(target)).equals(plan.originalBuffer);
+        matches = current.size === plan.originalBuffer.length && (await fs8.readFile(target)).equals(plan.originalBuffer);
       }
       if (!matches) {
         throw new Error(`Edit conflict: ${plan.relPath} changed after planning; re-read and retry`);
@@ -8502,43 +8506,43 @@ async function writePlannedFiles(plans) {
           createdDirs.push(d);
         }
       }
-      await fs9.mkdir(dir, { recursive: true });
+      await fs8.mkdir(dir, { recursive: true });
       const tmpPath = path9.join(
         dir,
         `.agy-tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
       );
       try {
-        await fs9.writeFile(tmpPath, plan.newContent, "utf8");
+        await fs8.writeFile(tmpPath, plan.newContent, "utf8");
         if (plan.originalMode !== null && process.platform !== "win32") {
-          await fs9.chmod(tmpPath, plan.originalMode);
+          await fs8.chmod(tmpPath, plan.originalMode);
         }
       } catch (tmpErr) {
         try {
-          await fs9.unlink(tmpPath);
+          await fs8.unlink(tmpPath);
         } catch {
         }
         throw tmpErr;
       }
       try {
-        await fs9.rename(tmpPath, target);
+        await fs8.rename(tmpPath, target);
         written.push(plan);
       } catch (renameErr) {
         try {
-          await fs9.unlink(tmpPath);
+          await fs8.unlink(tmpPath);
         } catch {
         }
         if (createdDirSet.has(target)) throw renameErr;
         written.push(plan);
         if (plan.originalSymlinkTarget) {
           try {
-            await fs9.unlink(target);
+            await fs8.unlink(target);
           } catch {
           }
         }
-        await fs9.writeFile(target, plan.newContent, "utf8");
+        await fs8.writeFile(target, plan.newContent, "utf8");
         if (plan.originalMode !== null && process.platform !== "win32") {
           try {
-            await fs9.chmod(target, plan.originalMode);
+            await fs8.chmod(target, plan.originalMode);
           } catch {
           }
         }
@@ -8552,16 +8556,16 @@ async function writePlannedFiles(plans) {
       const target = item.writeTargetPath;
       try {
         if (item.originalSymlinkTarget) {
-          await fs9.unlink(target).catch(() => {
+          await fs8.unlink(target).catch(() => {
           });
-          await fs9.symlink(item.originalSymlinkTarget, target);
+          await fs8.symlink(item.originalSymlinkTarget, target);
         } else if (item.existed && item.originalBuffer !== null) {
-          await fs9.writeFile(target, item.originalBuffer);
+          await fs8.writeFile(target, item.originalBuffer);
           if (item.originalMode !== null && process.platform !== "win32") {
-            await fs9.chmod(target, item.originalMode);
+            await fs8.chmod(target, item.originalMode);
           }
         } else if (!item.existed) {
-          await fs9.unlink(target).catch((unlinkErr) => {
+          await fs8.unlink(target).catch((unlinkErr) => {
             if (unlinkErr.code !== "ENOENT") throw unlinkErr;
           });
         }
@@ -8571,7 +8575,7 @@ async function writePlannedFiles(plans) {
     }
     for (let i = createdDirs.length - 1; i >= 0; i--) {
       try {
-        await fs9.rmdir(createdDirs[i]);
+        await fs8.rmdir(createdDirs[i]);
       } catch (cleanupErr) {
         if (cleanupErr.code !== "ENOENT") {
           rollbackFailures.push(`${createdDirs[i]}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
@@ -9347,7 +9351,7 @@ async function runApplyEdits(input) {
       };
     }
     try {
-      const st = await fs9.stat(resolvedVerifyCwd);
+      const st = await fs8.stat(resolvedVerifyCwd);
       if (!st.isDirectory()) {
         return {
           text: `Validation failed (0 files modified):
@@ -9446,10 +9450,10 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       let originalMode = null;
       let originalSymlinkTarget = null;
       try {
-        const lst = await fs9.lstat(item.writeTargetPath);
+        const lst = await fs8.lstat(item.writeTargetPath);
         if (lst.isSymbolicLink()) {
           try {
-            const st = await fs9.stat(item.writeTargetPath);
+            const st = await fs8.stat(item.writeTargetPath);
             if (st.isDirectory()) {
               errors.push(`${item.relPath}: target path is a directory`);
               continue;
@@ -9481,7 +9485,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
                 );
                 continue;
               }
-              originalSymlinkTarget = await fs9.readlink(item.writeTargetPath);
+              originalSymlinkTarget = await fs8.readlink(item.writeTargetPath);
             } else {
               errors.push(
                 `${item.relPath}: ${statErr instanceof Error ? statErr.message : String(statErr)}`
@@ -9490,7 +9494,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
             }
           }
         } else {
-          const st = await fs9.stat(item.writeTargetPath);
+          const st = await fs8.stat(item.writeTargetPath);
           if (st.isDirectory()) {
             errors.push(`${item.relPath}: target path is a directory`);
             continue;
@@ -9888,11 +9892,11 @@ ${packedDiff}`,
 
 // src/tools/batch-search.ts
 import { isUtf8 as isUtf83 } from "node:buffer";
-import { promises as fs13 } from "node:fs";
+import { promises as fs12 } from "node:fs";
 import path15 from "node:path";
 
 // src/utils/batch-search-shared.ts
-import { promises as fs10 } from "node:fs";
+import { promises as fs9 } from "node:fs";
 import path10 from "node:path";
 var MAX_CONTEXT_LINES = 20;
 function getRemainingMs(deadline) {
@@ -10100,7 +10104,7 @@ async function formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, sor
     const mtimes = /* @__PURE__ */ new Map();
     for (let i = 0; i < sortedFiles.length; i += 32) {
       await Promise.all(sortedFiles.slice(i, i + 32).map(async (file) => {
-        const stat = await fs10.lstat(path10.join(searchRoot, file)).catch(() => void 0);
+        const stat = await fs9.lstat(path10.join(searchRoot, file)).catch(() => void 0);
         mtimes.set(file, stat?.mtimeMs ?? -Infinity);
       }));
     }
@@ -10147,7 +10151,7 @@ function clampInt(val, min, max, fallback = min) {
 
 // src/utils/fff-adapter.ts
 import { isUtf8 as isUtf82 } from "node:buffer";
-import { promises as fs11 } from "node:fs";
+import { promises as fs10 } from "node:fs";
 import path11 from "node:path";
 var FFF_MAX_FILE_BYTES = 2 * 1024 * 1024;
 var FFF_GLOB_PAGE_SIZE = 500;
@@ -10188,13 +10192,13 @@ async function detectFffEncodingMismatch(files, displayToAbs, budget) {
     const abs = displayToAbs.get(fm.file);
     if (!abs) return `could not verify the encoding of ${fm.file}`;
     try {
-      const stat = await fs11.stat(abs);
+      const stat = await fs10.stat(abs);
       if (stat.size > FFF_MAX_FILE_BYTES) {
         return `${fm.file} is larger than the ${FFF_MAX_FILE_BYTES}-byte fff index limit`;
       }
       if (Date.now() >= budget.callDeadline) return checkDeadline(fm);
       const limit = Math.min(stat.size, FFF_MAX_FILE_BYTES) + 1;
-      const handle = await fs11.open(abs, "r");
+      const handle = await fs10.open(abs, "r");
       let buf;
       try {
         const chunk = Buffer.allocUnsafe(limit);
@@ -10672,7 +10676,7 @@ async function runFuzzyQueryWithFff(query, searchRoot, baseCwd, isFileTarget, bu
 }
 
 // src/utils/smart-search.ts
-import { promises as fs12 } from "node:fs";
+import { promises as fs11 } from "node:fs";
 import path12 from "node:path";
 var SYMBOL_BUCKETS = ["definitions", "exports/imports", "usages", "tests/comments"];
 var MAX_ENCLOSING_FILES = 20;
@@ -11017,9 +11021,9 @@ async function buildEnclosingSection(params) {
   await runWithConcurrency(filesToInspect, enclosingConcurrency, async ({ file }) => {
     try {
       const abs = path12.resolve(baseCwd, file);
-      const st = await fs12.stat(abs);
+      const st = await fs11.stat(abs);
       if (!st.isFile() || st.size > MAX_FILE_BYTES) return;
-      const buf = await fs12.readFile(abs);
+      const buf = await fs11.readFile(abs);
       const { content, encoding } = decodeTextBuffer(buf, { filePath: abs, allowLegacyEncoding: true });
       const lines = content.replace(/\r\n/g, "\n").split("\n");
       const cacheable = useOutlineCache && await isStableOutlineRead(abs, st, buf.length);
@@ -11103,7 +11107,7 @@ var REGEX_PREV_KEYWORDS = /* @__PURE__ */ new Set([
   "export",
   "default"
 ]);
-var isRegFile = (p) => fs12.stat(p).then((s) => s.isFile(), () => false);
+var isRegFile = (p) => fs11.stat(p).then((s) => s.isFile(), () => false);
 var isInsideDir2 = (root, cand) => {
   const rel = path12.relative(root, cand);
   return rel !== ".." && !rel.startsWith(`..${path12.sep}`) && !path12.isAbsolute(rel);
@@ -11317,8 +11321,8 @@ function extractRelativeSpecifiers(content, ext) {
 }
 async function findLocalImports(targetAbs, cwd) {
   try {
-    if ((await fs12.stat(targetAbs)).size > MAX_FILE_BYTES) return [];
-    const buf = await fs12.readFile(targetAbs);
+    if ((await fs11.stat(targetAbs)).size > MAX_FILE_BYTES) return [];
+    const buf = await fs11.readFile(targetAbs);
     if (isLikelyBinary(buf)) return [];
     const specs = extractRelativeSpecifiers(buf.toString("utf8"), path12.extname(targetAbs).toLowerCase());
     const resolved = await Promise.all(specs.map((s) => resolveLocalImport(s, path12.dirname(targetAbs), cwd)));
@@ -11398,7 +11402,7 @@ async function findMatchingTests(relTarget, cwd) {
   const found = /* @__PURE__ */ new Set();
   const scan = async (relDir, re) => {
     try {
-      const ents = await fs12.readdir(relDir ? path12.resolve(cwd, relDir) : cwd, { withFileTypes: true });
+      const ents = await fs11.readdir(relDir ? path12.resolve(cwd, relDir) : cwd, { withFileTypes: true });
       const subs = [];
       for (const e of ents) {
         if (e.isFile() && re.test(e.name)) {
@@ -11480,7 +11484,7 @@ async function runRelatedQuery(params) {
   if (!trimmed) throw new Error("Related query 'pattern' must be a non-empty file path");
   let targetAbs = resolvePath(trimmed, baseCwd), cwd = baseCwd;
   if (!isInsideDir2(cwd, targetAbs)) {
-    const [rc, rt] = await Promise.all([fs12.realpath(baseCwd), fs12.realpath(targetAbs)]).catch(() => ["", ""]);
+    const [rc, rt] = await Promise.all([fs11.realpath(baseCwd), fs11.realpath(targetAbs)]).catch(() => ["", ""]);
     if (!rc || !rt) throw new Error(`Target file does not exist or is outside cwd: ${trimmed}`);
     if (!isInsideDir2(rc, rt)) throw new Error(`Target file must be inside cwd: ${trimmed}`);
     cwd = rc;
@@ -11488,7 +11492,7 @@ async function runRelatedQuery(params) {
   }
   let stat;
   try {
-    stat = await fs12.stat(targetAbs);
+    stat = await fs11.stat(targetAbs);
   } catch (err) {
     if (isEnoentError(err)) {
       const hint = await formatDidYouMeanSuffix(targetAbs, cwd);
@@ -19654,7 +19658,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
   const summary = query.outputMode === "count" || query.outputMode === "files_with_matches";
   const typeGlobs = resolveFileTypeGlobs(query.fileType);
   const matchesType = fileTypeMatcher(query.fileType);
-  const fileStat = await fs13.stat(searchRoot);
+  const fileStat = await fs12.stat(searchRoot);
   const isFileTarget = fileStat.isFile();
   if (isFileTarget) {
     if (typeGlobs && !matchesType(searchRoot)) {
@@ -19673,7 +19677,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget, patternO
         return { files: [], totalMatches: 0, truncated: false };
       }
     }
-    const fh = await fs13.open(searchRoot, "r");
+    const fh = await fs12.open(searchRoot, "r");
     try {
       const head = Buffer.alloc(Math.min(fileStat.size, 8192));
       const { bytesRead } = await fh.read(head, 0, head.length, 0);
@@ -20123,7 +20127,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     }
     return globNegated ? !matched : matched;
   };
-  const stat = await fs13.stat(searchRoot);
+  const stat = await fs12.stat(searchRoot);
   const perFileCap = stat.isFile() ? maxResults : Math.min(maxResults, 50);
   let targetFiles;
   let discoveryBudgetExceeded = false;
@@ -20247,9 +20251,9 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     const results = await Promise.all(
       batch.map(async ({ abs: absFile, rel: relFile }) => {
         try {
-          const st = await fs13.stat(absFile);
+          const st = await fs12.stat(absFile);
           if (st.size > 2 * 1024 * 1024) return null;
-          const buf = await fs13.readFile(absFile);
+          const buf = await fs12.readFile(absFile);
           if (isLikelyBinary(buf)) return null;
           if (patternBuf && buf.indexOf(patternBuf) === -1) {
             if (patternIsAscii || isUtf83(buf)) return null;
@@ -20489,7 +20493,7 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
     unignoreGitignoreDir
   });
   if (!isFileTarget && !query.fileType && !query.glob && !walked.truncated && !walked.timedOut && !walked.dirsTruncated) {
-    const realRootDir = await fs13.realpath(searchRoot).catch(() => searchRoot);
+    const realRootDir = await fs12.realpath(searchRoot).catch(() => searchRoot);
     storeWorkspaceFileIndex(
       {
         rootDir: searchRoot,
@@ -21362,7 +21366,7 @@ ${FFF_NOTE_PREFIX}${message}]`;
     const searchRoot = effectivePath ? resolvePath(effectivePath, baseCwd) : baseCwd;
     let targetStat;
     try {
-      targetStat = await fs13.stat(searchRoot);
+      targetStat = await fs12.stat(searchRoot);
     } catch (err) {
       const hint = isEnoentError(err) ? await formatDidYouMeanSuffix(searchRoot, baseCwd, { allowDirs: true }) : "";
       throw new Error(`Path does not exist: ${effectivePath || baseCwd}${hint}`);
@@ -21666,7 +21670,7 @@ async function runBatchSearch(input, options = {}) {
   const queries = rawQueries;
   const baseCwd = resolvePath(input.cwd || process.cwd());
   try {
-    const st = await fs13.stat(baseCwd);
+    const st = await fs12.stat(baseCwd);
     if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
@@ -21843,7 +21847,7 @@ ${formatFileMatches(
 }
 
 // src/tools/read-slices.ts
-import { promises as fs14 } from "node:fs";
+import { promises as fs13 } from "node:fs";
 import path16 from "node:path";
 
 // src/utils/symbol-shorthand.ts
@@ -22497,7 +22501,7 @@ async function runReadSlices(input, outlineMode = "outline") {
           let checkedOutlineCache = false;
           if (outlineMode === "outline" && !fileCache.has(absPath)) {
             checkedOutlineCache = true;
-            const stat2 = await fs14.stat(absPath);
+            const stat2 = await fs13.stat(absPath);
             if (!stat2.isFile()) {
               throw new Error(`Not a regular file: ${absPath}`);
             }
@@ -22964,7 +22968,7 @@ async function runQuickOutline(input) {
 }
 
 // src/tools/run-checks.ts
-import { promises as fs15 } from "node:fs";
+import { promises as fs14 } from "node:fs";
 import { performance } from "node:perf_hooks";
 async function mapWithConcurrency(items, concurrency, worker) {
   const results = new Array(items.length);
@@ -23175,7 +23179,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   }
   const baseCwd = resolvePath(input.cwd || process.cwd());
   try {
-    const st = await fs15.stat(baseCwd);
+    const st = await fs14.stat(baseCwd);
     if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
@@ -23227,7 +23231,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     const cmdCwd = trimmedSpecCwd ? resolvePath(trimmedSpecCwd, baseCwd) : baseCwd;
     if (trimmedSpecCwd) {
       try {
-        const st = await fs15.stat(cmdCwd);
+        const st = await fs14.stat(cmdCwd);
         if (!st.isDirectory()) {
           return {
             text: `Error: commands[${i}].cwd is not a directory: ${cmdCwd}`,
@@ -24879,19 +24883,19 @@ async function runAgyFastCli(argv, io = {}) {
       const fallbackFile = resolvePath(trimmedInputFile, defaultCwd);
       if (fallbackFile !== resolvedFile) {
         try {
-          await fs16.access(resolvedFile);
+          await fs15.access(resolvedFile);
         } catch (err) {
           const code = err?.code;
           if (code === "ENOENT") {
             try {
-              await fs16.access(fallbackFile);
+              await fs15.access(fallbackFile);
               resolvedFile = fallbackFile;
             } catch {
             }
           }
         }
       }
-      const preStat = await fs16.stat(resolvedFile);
+      const preStat = await fs15.stat(resolvedFile);
       if (!preStat.isFile()) {
         throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
       }
@@ -24900,7 +24904,7 @@ async function runAgyFastCli(argv, io = {}) {
       }
       let fh;
       try {
-        fh = await fs16.open(resolvedFile, "r");
+        fh = await fs15.open(resolvedFile, "r");
       } catch (err) {
         if (err?.code === "EISDIR") {
           throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
@@ -25158,7 +25162,7 @@ function shouldCliExitNonZero(tool, result) {
 }
 
 // src/mcp-server-core.ts
-import fs20 from "node:fs";
+import fs19 from "node:fs";
 import path20 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 
@@ -25805,12 +25809,12 @@ ${serialized}`);
 };
 
 // src/utils/mcp-cwd.ts
-import fs18 from "node:fs";
+import fs17 from "node:fs";
 import os4 from "node:os";
 import path18 from "node:path";
 
 // src/utils/session-workspace.ts
-import fs17 from "node:fs";
+import fs16 from "node:fs";
 import path17 from "node:path";
 
 // src/utils/snapshot.ts
@@ -25853,7 +25857,7 @@ var SNAPSHOT_IGNORE_MAX_BYTES = 64 * 1024;
 function canonicalizeDirSync(dirPath) {
   const resolved = path17.resolve(dirPath);
   try {
-    return typeof fs17.realpathSync.native === "function" ? fs17.realpathSync.native(resolved) : fs17.realpathSync(resolved);
+    return typeof fs16.realpathSync.native === "function" ? fs16.realpathSync.native(resolved) : fs16.realpathSync(resolved);
   } catch {
     return resolved;
   }
@@ -25884,7 +25888,7 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
         if (!allowLinkedDevCheckout) {
           return trimmedEnvRoot;
         }
-        const isDevCheckout = fs17.existsSync(
+        const isDevCheckout = fs16.existsSync(
           path17.join(canonEnvRoot, "src", "mcp-server.ts")
         );
         if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
@@ -25896,7 +25900,7 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
   const resolvedScriptRoot = path17.resolve(scriptPluginRoot);
   const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
   if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs17.existsSync(path17.join(canonScriptRoot, "plugin.json")) && !fs17.existsSync(path17.join(canonScriptRoot, "src", "mcp-server.ts"));
+    const isRuntimeOnlyInstall = fs16.existsSync(path17.join(canonScriptRoot, "plugin.json")) && !fs16.existsSync(path17.join(canonScriptRoot, "src", "mcp-server.ts"));
     if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
       return scriptPluginRoot;
     }
@@ -26010,7 +26014,7 @@ function nearestExistingDirSync(targetPath, platform = process.platform) {
   let cur = pathMod.resolve(targetPath);
   for (let depth = 0; depth < 64; depth++) {
     try {
-      const st = fs18.statSync(cur);
+      const st = fs17.statSync(cur);
       if (st.isDirectory()) return cur;
     } catch {
     }
@@ -26078,12 +26082,12 @@ function inferProjectRootSync(targetPath, env, platform) {
   for (let depth = 0; depth < 32; depth++) {
     if (detectNonWorkspaceCwd(env, cur, platform) !== null) break;
     try {
-      if (fs18.existsSync(pathMod.join(cur, ".git"))) {
+      if (fs17.existsSync(pathMod.join(cur, ".git"))) {
         return cur;
       }
       if (!nearestManifestDir) {
         for (const manifest of PROJECT_ROOT_MANIFESTS) {
-          if (fs18.existsSync(pathMod.join(cur, manifest))) {
+          if (fs17.existsSync(pathMod.join(cur, manifest))) {
             nearestManifestDir = cur;
             break;
           }
@@ -26235,7 +26239,7 @@ function inferCwdFromAllAbsoluteToolArgs(toolName, args, platform = process.plat
 }
 
 // src/utils/host-compat.ts
-import fs19 from "node:fs";
+import fs18 from "node:fs";
 import os5 from "node:os";
 import path19 from "node:path";
 var HOST_COMPAT_RULES = [
@@ -26518,7 +26522,7 @@ function getConfigPath(env = process.env) {
 }
 function readSavedEditsFormatSync(env = process.env) {
   try {
-    const raw = fs19.readFileSync(getConfigPath(env), "utf8");
+    const raw = fs18.readFileSync(getConfigPath(env), "utf8");
     const parsed = JSON.parse(raw);
     return parseEditsFormatMode(parsed?.editsFormat) ?? void 0;
   } catch {
@@ -26916,7 +26920,7 @@ function createAgyFastServer(options = {}) {
       defaultCwd = void 0;
       for (const candidate of paths) {
         try {
-          if (fs20.statSync(candidate).isDirectory()) {
+          if (fs19.statSync(candidate).isDirectory()) {
             defaultCwd = candidate;
             return;
           }
