@@ -10,12 +10,41 @@ import {
   type CorruptedItem,
 } from "../utils/arg-validation.js";
 import {
+  buildGlobFallbackPlan,
+  clampInt,
+  DEFAULT_LOCKFILE_EXCLUDES,
+  DEFAULT_MINIFIED_EXCLUDES,
+  DEFAULT_SOURCEMAP_EXCLUDES,
+  type FileMatches,
+  fileTypeMatcher,
+  formatGlobWalkResult,
+  getRemainingMs,
+  globTargetsDir,
+  isNoiseExcludedBasename,
+  MAX_CONTEXT_LINES,
+  normalizeGlobPattern,
+  type QueryBudgetContext,
+  relativeFile,
+  resolveFileTypeGlobs,
+  resolveNoiseExcludeFlags,
+  type SearchLine,
+  type SearchQuery,
+  selectKeptFileLines,
+  shouldIncludeHidden,
+} from "../utils/batch-search-shared.js";
+import {
   execBinaryAsync,
   isRipgrepAvailable,
   resolveRipgrepBinary,
   withNonInteractiveGitEnv,
   type ExecResult,
 } from "../utils/exec-utils.js";
+import {
+  runFuzzyQueryWithFff,
+  runGlobQueryWithFff,
+  runTextOrRegexWithFff,
+} from "../utils/fff-adapter.js";
+import { isFffDisabledForOneShotCli } from "../utils/fff-search.js";
 import { rankFuzzyPaths } from "../utils/fuzzy-match.js";
 import {
   DEFAULT_IGNORE_DIRS,
@@ -51,23 +80,14 @@ import {
 } from "../utils/smart-search.js";
 import { extractSymbols } from "./outliners/index.js";
 
-export type SearchQueryType = "text" | "regex" | "glob" | "fuzzy" | "git" | "symbol" | "related";
-
-export interface SearchQuery {
-  type: SearchQueryType;
-  pattern: string;
-  path?: string;
-  cwd?: string;
-  glob?: string;
-  fileType?: string;
-  multiline?: boolean;
-  enclosing?: boolean;
-  outputMode?: "content" | "files_with_matches" | "count";
-  sortBy?: "path" | "mtime";
-  caseSensitive?: boolean;
-  contextLines?: number;
-  maxResults?: number;
-}
+export {
+  DEFAULT_LOCKFILE_EXCLUDES,
+  DEFAULT_MINIFIED_EXCLUDES,
+  DEFAULT_SOURCEMAP_EXCLUDES,
+  MAX_CONTEXT_LINES,
+  patternTargetsHiddenPath,
+} from "../utils/batch-search-shared.js";
+export type { SearchQuery, SearchQueryType } from "../utils/batch-search-shared.js";
 
 export interface BatchSearchInput {
   cwd?: string;
@@ -75,7 +95,6 @@ export interface BatchSearchInput {
   maxChars?: number;
 }
 
-export const MAX_CONTEXT_LINES = 20;
 const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 60_000;
 const DEFAULT_WALK_TIMEOUT_MS = 12_000;
 const DEFAULT_WALK_MAX_DIRS = 20_000;
@@ -88,18 +107,6 @@ export interface BatchSearchRuntimeOptions {
   walkTimeoutMs?: number;
   /** Max directories visited per walkFiles scan (default 20_000). */
   walkMaxDirs?: number;
-}
-
-interface QueryBudgetContext {
-  callDeadline: number;
-  walkTimeoutMs: number;
-  walkMaxDirs: number;
-  dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
-  ignoreCache?: Map<string, Promise<GitignoreRule[]>>;
-}
-
-function getRemainingMs(deadline: number): number {
-  return Math.max(0, deadline - Date.now());
 }
 
 function getEffectiveWalkTimeoutMs(budget: QueryBudgetContext): number {
@@ -628,80 +635,10 @@ export function validateReadonlyGitArgs(pattern: string): string[] {
   return ["--no-pager", subcmd, ...rest];
 }
 
-const FILE_TYPE_GLOBS: Record<string, string[]> = {
-  ts: ["*.ts", "*.tsx", "*.mts", "*.cts"],
-  typescript: ["*.ts", "*.tsx", "*.mts", "*.cts"],
-  js: ["*.js", "*.jsx", "*.mjs", "*.cjs"],
-  javascript: ["*.js", "*.jsx", "*.mjs", "*.cjs"],
-  py: ["*.py", "*.pyi"],
-  python: ["*.py", "*.pyi"],
-  go: ["*.go"],
-  gd: ["*.gd"],
-  gdscript: ["*.gd"],
-  rust: ["*.rs"],
-  rs: ["*.rs"],
-  java: ["*.java"],
-  kt: ["*.kt", "*.kts"],
-  kotlin: ["*.kt", "*.kts"],
-  c: ["*.c", "*.h"],
-  cpp: ["*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.h"],
-  cs: ["*.cs"],
-  csharp: ["*.cs"],
-  swift: ["*.swift"],
-  rb: ["*.rb"],
-  ruby: ["*.rb"],
-  php: ["*.php"],
-  css: ["*.css", "*.scss", "*.sass", "*.less"],
-  html: ["*.html", "*.htm"],
-  vue: ["*.vue"],
-  svelte: ["*.svelte"],
-  md: ["*.md", "*.mdx", "*.markdown"],
-  markdown: ["*.md", "*.mdx", "*.markdown"],
-  json: ["*.json", "*.jsonc"],
-  yaml: ["*.yml", "*.yaml"],
-  yml: ["*.yml", "*.yaml"],
-  toml: ["*.toml"],
-  xml: ["*.xml"],
-  sql: ["*.sql"],
-  sh: ["*.sh", "*.bash", "*.zsh"],
-  shell: ["*.sh", "*.bash", "*.zsh"],
-};
-
-function resolveFileTypeGlobs(fileType?: string | null): string[] | null {
-  if (fileType === undefined || fileType === null) return null;
-  if (typeof fileType !== "string") throw new Error("fileType must be a string");
-  const key = fileType.trim().toLowerCase().replace(/^\./, "");
-  if (!key) return null;
-  const mapped = FILE_TYPE_GLOBS[key];
-  if (Object.hasOwn(FILE_TYPE_GLOBS, key)) return mapped!;
-  if (/^[a-z0-9]+$/i.test(key)) return [`*.${key}`];
-  throw new Error(`Unsupported fileType '${fileType}'`);
-}
-
-function fileTypeMatcher(fileType?: string): (file: string) => boolean {
-  const matchers = (resolveFileTypeGlobs(fileType) ?? []).map(globToRegExp);
-  return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path.basename(file)));
-}
-
-interface SearchLine {
-  lineNumber: number;
-  text: string;
-  isMatch: boolean;
-  matchStart?: number;
-  matchEnd?: number;
-}
-
 interface MatchedLineInfo {
   lineIndex: number;
   matchStart?: number;
   matchEnd?: number;
-}
-
-interface FileMatches {
-  file: string;
-  lines: SearchLine[];
-  count?: number;
-  encoding?: TextFileEncoding;
 }
 
 function formatMatchedFileHeader(
@@ -957,115 +894,6 @@ function analyzeRgIdentityEscapes(pattern: string): RgEscapeAnalysis {
 
 export function sanitizeRgIdentityEscapes(pattern: string): string {
   return analyzeRgIdentityEscapes(pattern).sanitized;
-}
-
-export function patternTargetsHiddenPath(raw?: string): boolean {
-  if (!raw) return false;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.startsWith("!")) return false;
-  const norm = trimmed.replace(/\\/g, "/");
-  return /(?:^|[/{,(\s])\.(?!\.?(?:\/|$|,|\}|\)|\s))/.test(norm);
-}
-
-function shouldIncludeHidden(
-  searchRoot: string,
-  baseCwd: string,
-  ...patterns: Array<string | undefined>
-): boolean {
-  const relSearchRoot = toPosixPath(path.relative(baseCwd, searchRoot));
-  if (patternTargetsHiddenPath(relSearchRoot)) return true;
-  return patterns.some((p) => patternTargetsHiddenPath(p));
-}
-
-export const DEFAULT_LOCKFILE_EXCLUDES = [
-  "package-lock.json",
-  "pnpm-lock.yaml",
-  "yarn.lock",
-  "bun.lock",
-  "bun.lockb",
-  "Cargo.lock",
-  "uv.lock",
-  "poetry.lock",
-  "composer.lock",
-  "Gemfile.lock",
-  "Podfile.lock",
-] as const;
-
-const DEFAULT_LOCKFILE_LOWER_SET = new Set<string>(
-  DEFAULT_LOCKFILE_EXCLUDES.map((name) => name.toLowerCase()),
-);
-
-export const DEFAULT_MINIFIED_EXCLUDES = [
-  "*.min.js",
-  "*.min.css",
-  "*.min.mjs",
-  "*.min.cjs",
-] as const;
-
-const DEFAULT_MINIFIED_LOWER_SUFFIXES = [
-  ".min.js",
-  ".min.css",
-  ".min.mjs",
-  ".min.cjs",
-] as const;
-
-export const DEFAULT_SOURCEMAP_EXCLUDES = ["*.map"] as const;
-
-function globTargetsLockfiles(glob: string): boolean {
-  return /(?:^|[^a-z0-9])lock(?:file|b|\b(?![/\\]))/i.test(glob);
-}
-
-function globTargetsMinified(glob: string): boolean {
-  return /\.min(?:\.|[*?[{}]|,|$)|\.\{(?:[^}]*,)?min(?:\.|[*?[{]|(?=[,}]))/i.test(glob);
-}
-
-function globTargetsSourcemaps(glob: string): boolean {
-  return /\.map(?:[^a-z0-9]|$)|\.\{(?:[^}]*,)?map(?:[*?[{]|(?=[,}]))/i.test(glob);
-}
-
-interface NoiseExcludeFlags {
-  excludeLockfiles: boolean;
-  excludeMinified: boolean;
-  excludeSourcemaps: boolean;
-}
-
-function resolveNoiseExcludeFlags(
-  positiveGlob: string | null,
-  typeGlobs: string[] | null,
-): NoiseExcludeFlags {
-  const targeted = (predicate: (g: string) => boolean): boolean =>
-    Boolean(
-      (positiveGlob && predicate(positiveGlob)) ||
-        (typeGlobs && typeGlobs.some(predicate)),
-    );
-  return {
-    excludeLockfiles: !targeted(globTargetsLockfiles),
-    excludeMinified: !targeted(globTargetsMinified),
-    excludeSourcemaps: !targeted(globTargetsSourcemaps),
-  };
-}
-
-function isNoiseExcludedBasename(
-  basename: string,
-  flags: NoiseExcludeFlags,
-): boolean {
-  if (!flags.excludeLockfiles && !flags.excludeMinified && !flags.excludeSourcemaps) {
-    return false;
-  }
-  const lower = basename.toLowerCase();
-  if (flags.excludeLockfiles && DEFAULT_LOCKFILE_LOWER_SET.has(lower)) {
-    return true;
-  }
-  if (
-    flags.excludeMinified &&
-    DEFAULT_MINIFIED_LOWER_SUFFIXES.some((suffix) => lower.endsWith(suffix))
-  ) {
-    return true;
-  }
-  if (flags.excludeSourcemaps && lower.endsWith(".map")) {
-    return true;
-  }
-  return false;
 }
 
 export type RgExit2Classification =
@@ -1549,42 +1377,20 @@ async function runTextOrRegexWithRg(
       break;
     }
     const fileCap = query.multiline ? maxResults : Math.min(count, perFileCap);
-    const budget = Math.min(fileCap, maxResults - totalMatches);
+    const fileBudget = Math.min(fileCap, maxResults - totalMatches);
     const sorted = [...(byFile.get(relFile)?.values() ?? [])].sort(
       (a, b) => a.lineNumber - b.lineNumber,
     );
-    const lines: SearchLine[] = [];
-    let kept = 0;
-    let lastKeptMatchLine = -1;
-    for (const line of sorted) {
-      if (line.isMatch) {
-        if (kept === budget) {
-          truncated = true;
-          if (
-            lastKeptMatchLine !== -1 &&
-            line.lineNumber <= lastKeptMatchLine + contextLines
-          ) {
-            lines.push({ lineNumber: line.lineNumber, text: line.text, isMatch: false });
-          }
-          continue;
-        }
-        kept += 1;
-        lastKeptMatchLine = line.lineNumber;
-        lines.push(line);
-      } else if (kept < budget || line.lineNumber <= lastKeptMatchLine + contextLines) {
-        // Before the budget is spent, a context line belongs to a kept match;
-        // afterwards only the after-context of the last kept match remains.
-        lines.push(line);
-      }
-    }
-    if (kept === 0) continue;
+    const keptLines = selectKeptFileLines(sorted, fileBudget, contextLines);
+    if (keptLines.truncated) truncated = true;
+    if (keptLines.kept === 0) continue;
     const encoding = fileEncodings.get(relFile);
     files.push({
       file: relFile,
-      lines,
+      lines: keptLines.lines,
       ...(encoding === "gb18030" ? { encoding } : {}),
     });
-    totalMatches += kept;
+    totalMatches += keptLines.kept;
   }
 
   return {
@@ -1989,114 +1795,6 @@ async function runTextOrRegexWithNode(
   };
 }
 
-interface GlobFallbackPlan {
-  match: (relPosix: string, base: string) => boolean;
-  matchedNote: string;
-  emptyMessage: string;
-}
-
-function buildGlobFallbackPlan(pattern: string): GlobFallbackPlan | null {
-  // Case 1: Regex alternation (`a|b|c`) accidentally passed to a glob query
-  if (!pattern.includes("{") && pattern.includes("|")) {
-    const terms = pattern
-      .split("|")
-      .map((part) => part.trim())
-      .filter(Boolean);
-    if (terms.length >= 2) {
-      const termMatchers = terms.map((term) => {
-        const hasGlobMeta = /[*?[\]{}]/.test(term);
-        if (hasGlobMeta) {
-          try {
-            const re = globToRegExp(term);
-            const matchBase = !term.includes("/");
-            return (relPosix: string, base: string) =>
-              re.test(relPosix) || (matchBase && re.test(base));
-          } catch {
-            // Fall through to case-insensitive substring matching
-          }
-        }
-        const needle = term.toLowerCase();
-        return (relPosix: string) => relPosix.toLowerCase().includes(needle);
-      });
-      const allBare = terms.every((t) => !/[*?[\]{}/]/.test(t));
-      const label = allBare ? `**/*{${terms.join(",")}}*` : `{${terms.join(",")}}`;
-      return {
-        match: (relPosix, base) => termMatchers.some((fn) => fn(relPosix, base)),
-        matchedNote: `[note: exact glob matched 0 files; auto-expanded regex '|' to "${label}" (glob uses * and {a,b}, not |)]`,
-        emptyMessage: "(no files matched; hint: glob uses * and {a,b}, not regex |)",
-      };
-    }
-  }
-
-  // Case 2: Bare keyword without glob wildcards, slashes, or extension dot (e.g. "proxy")
-  if (/^[A-Za-z0-9_-]+$/.test(pattern)) {
-    const needle = pattern.toLowerCase();
-    return {
-      match: (relPosix) => relPosix.toLowerCase().includes(needle),
-      matchedNote: `[note: exact glob "${pattern}" matched 0 files; showing case-insensitive path matches for "*${pattern}*"]`,
-      emptyMessage: "(no files matched)",
-    };
-  }
-
-  return null;
-}
-
-async function formatGlobWalkResult(
-  walked: { files: string[]; truncated: boolean; timedOut?: boolean; dirsTruncated?: boolean },
-  searchRoot: string,
-  baseCwd: string,
-  maxResults: number,
-  sortBy: SearchQuery["sortBy"],
-  notePrefix?: string,
-): Promise<string> {
-  const relPrefix = toPosixPath(path.relative(baseCwd, searchRoot));
-  const sortedFiles = [...walked.files].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  if (sortBy === "mtime") {
-    const mtimes = new Map<string, number>();
-    for (let i = 0; i < sortedFiles.length; i += 32) {
-      await Promise.all(sortedFiles.slice(i, i + 32).map(async (file) => {
-        const stat = await fs.lstat(path.join(searchRoot, file)).catch(() => undefined);
-        mtimes.set(file, stat?.mtimeMs ?? -Infinity);
-      }));
-    }
-    sortedFiles.sort((a, b) => mtimes.get(b)! - mtimes.get(a)! || (a < b ? -1 : a > b ? 1 : 0));
-  }
-  const items = sortedFiles.slice(0, maxResults).map((f) => {
-    if (!relPrefix || relPrefix === ".") return f;
-    return `${relPrefix}/${f}`;
-  });
-  const truncated = walked.truncated || sortedFiles.length > maxResults;
-  const header = notePrefix ? `${notePrefix}\n` : "";
-
-  if (!truncated) {
-    return `${header}${items.join("\n")}`;
-  }
-
-  // Summarize omitted matches by top-level directory so callers can scope follow-ups
-  const omitted = sortedFiles.slice(maxResults);
-  const dirCounts = new Map<string, number>();
-  for (const f of omitted) {
-    const slash = f.indexOf("/");
-    const bucket = slash === -1 ? "(root)" : `${f.slice(0, slash)}/`;
-    dirCounts.set(bucket, (dirCounts.get(bucket) ?? 0) + 1);
-  }
-  const topDirs = [...dirCounts.entries()]
-    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-    .slice(0, 6)
-    .map(([dir, cnt]) => `${dir} (${cnt})`);
-  const totalLabel = walked.truncated
-    ? `${walked.files.length}+`
-    : String(walked.files.length);
-  const dirSummary =
-    topDirs.length > 0 ? `; omitted dirs: ${topDirs.join(", ")}` : "";
-  const budgetNote =
-    walked.timedOut || walked.dirsTruncated
-      ? "; scan budget reached — narrow 'path' or 'glob'"
-      : "";
-  const suffix = `\n... [truncated at ${maxResults} of ${totalLabel} files${dirSummary}${budgetNote}]`;
-  return `${header}${items.join("\n")}${suffix}`;
-}
-
 async function runGlobQuery(
   query: SearchQuery,
   searchRoot: string,
@@ -2108,7 +1806,9 @@ async function runGlobQuery(
   const pattern = query.pattern.trim() || "**/*";
   const matcher = globToRegExp(pattern);
   const matchesType = fileTypeMatcher(query.fileType);
-  const matchBasename = !pattern.includes("/");
+  // Basename matching follows the normalized spelling (`./readme*` is a basename glob),
+  // so the auto walk and the fff fast path scope slash-less patterns identically.
+  const matchBasename = !normalizeGlobPattern(pattern).includes("/");
   const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern);
 
   if (isFileTarget) {
@@ -2203,10 +1903,6 @@ async function runGlobQuery(
   }
 
   return "(no files matched)";
-}
-
-function relativeFile(baseCwd: string, file: string): string {
-  return toPosixPath(path.relative(baseCwd, path.resolve(baseCwd, file))) || path.basename(file);
 }
 
 async function runFuzzyQuery(
@@ -3217,6 +2913,8 @@ interface ExecutedQuerySection {
   header: string;
   schemaError?: boolean;
   customFit?: (charBudget: number, byteBudget: number) => string | null;
+  /** Sanitized fff-fallback diagnostic line, re-appended by every fitted branch. */
+  fitNote?: string;
   contentResult?: {
     files: FileMatches[];
     totalMatches: number;
@@ -3247,6 +2945,7 @@ async function executeSingleQuery(
   baseCwd: string,
   useRg: boolean,
   budget: QueryBudgetContext,
+  engine: "auto" | "fff",
 ): Promise<ExecutedQuerySection> {
   // Normalize null optional fields emitted by OpenAI strict-schema hosts (e.g. Codex / Pi)
   const rawRecord = rawQuery as unknown as Record<string, unknown>;
@@ -3270,6 +2969,22 @@ async function executeSingleQuery(
   const cwdStr = typeof query.cwd === "string" && query.cwd.trim() ? query.cwd.trim() : "";
   const effectivePath = pathStr || cwdStr || undefined;
   const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${effectivePath ? ` (in ${effectivePath})` : ""}`;
+  let fallbackNote: string | null = null;
+  // One short line per fallback: a raw SDK error can carry newlines and whole module
+  // paths, which would let a single note eat the shared output budget. The whole note
+  // line stays at ~160 characters.
+  const FFF_NOTE_PREFIX = "[note: fff fallback -> auto: ";
+  const noteSuffix = (): string => {
+    if (!fallbackNote) return "";
+    const oneLine = fallbackNote.replace(/\s+/g, " ").trim();
+    if (!oneLine) return "";
+    const maxMessage = 160 - FFF_NOTE_PREFIX.length - 1;
+    const message =
+      oneLine.length > maxMessage ? oneLine.slice(0, maxMessage) : oneLine;
+    return `\n${FFF_NOTE_PREFIX}${message}]`;
+  };
+  const noteFit = (): { fitNote?: string } =>
+    fallbackNote ? { fitNote: noteSuffix() } : {};
   try {
     if (!query.pattern || typeof query.pattern !== "string") {
       throw new QuerySchemaError(
@@ -3385,16 +3100,64 @@ async function executeSingleQuery(
     }
 
     if (query.type === "glob") {
+      if (engine === "fff") {
+        const fffGlob = await runGlobQueryWithFff(
+          query,
+          searchRoot,
+          baseCwd,
+          targetStat.isFile(),
+          budget,
+        );
+        if (fffGlob.ok) {
+          return { header, text: `${header}\n${fffGlob.value}` };
+        }
+        fallbackNote = fffGlob.reason;
+      }
       const out = await runGlobQuery(query, searchRoot, baseCwd, targetStat.isFile(), budget);
-      return { header, text: `${header}\n${out}` };
+      return { header, text: `${header}\n${out}${noteSuffix()}`, ...noteFit() };
     }
 
     if (query.type === "fuzzy") {
+      if (engine === "fff") {
+        const fffFuzzy = await runFuzzyQueryWithFff(
+          query,
+          searchRoot,
+          baseCwd,
+          targetStat.isFile(),
+          budget,
+        );
+        if (fffFuzzy.ok) {
+          return { header, text: `${header}\n${fffFuzzy.value}` };
+        }
+        fallbackNote = fffFuzzy.reason;
+      }
       const out = await runFuzzyQuery(query, searchRoot, baseCwd, targetStat.isFile(), budget);
-      return { header, text: `${header}\n${out}` };
+      return { header, text: `${header}\n${out}${noteSuffix()}`, ...noteFit() };
     }
 
-    const runContentSearch = async (q: SearchQuery, root: string) => {
+    const runContentSearch = async (
+      q: SearchQuery,
+      root: string,
+      allowFff = true,
+    ): Promise<{
+      files: FileMatches[];
+      totalMatches: number;
+      truncated: boolean;
+      budgetExceeded?: boolean;
+      permissionDenied?: boolean;
+    }> => {
+      if (engine === "fff" && allowFff) {
+        const fffRes = await runTextOrRegexWithFff(
+          q,
+          root,
+          baseCwd,
+          targetStat.isFile(),
+          useRg,
+          budget,
+        );
+        if (fffRes.ok) return fffRes.value;
+        fallbackNote = fffRes.reason;
+      }
       if (useRg) {
         try {
           return await runTextOrRegexWithRg(q, root, baseCwd, budget);
@@ -3465,6 +3228,7 @@ async function executeSingleQuery(
           const res = await runContentSearch(
             { type: "text", pattern: needle, maxResults, contextLines: 0 },
             root,
+            false,
           );
           return res.files;
         },
@@ -3498,7 +3262,7 @@ async function executeSingleQuery(
         : query.enclosing && !summaryMode
           ? { ...query, contextLines: 0 }
           : query;
-      const res = await runContentSearch(execQuery, searchRoot);
+      const res = await runContentSearch(execQuery, searchRoot, !isSymbol);
       const budgetNote = res.budgetExceeded ? "; scan budget reached — narrow 'path' or 'glob'" : "";
       const permNote = res.permissionDenied ? PERMISSION_DENIED_WARNING : "";
       if (summaryMode) {
@@ -3511,7 +3275,7 @@ async function executeSingleQuery(
         const footer = res.truncated && res.files.length > 0
           ? `\n... [truncated; showing ${res.files.length} files${budgetNote}]`
           : "";
-        return { header, text: `${header}\n${body}${footer}${permNote}` };
+        return { header, text: `${header}\n${body}${footer}${permNote}${noteSuffix()}`, ...noteFit() };
       }
       if (query.enclosing) {
         const sec = await buildEnclosingSection({
@@ -3534,8 +3298,9 @@ async function executeSingleQuery(
         });
         return {
           header,
-          text: `${sec.text}${permNote}`,
+          text: `${sec.text}${permNote}${noteSuffix()}`,
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote),
+          ...noteFit(),
         };
       }
       if (isSymbol) {
@@ -3562,10 +3327,11 @@ async function executeSingleQuery(
             (res.budgetExceeded && res.files.length > 0
               ? "\n... [scan budget reached — narrow 'path' or 'glob']"
               : "");
-      const text = `${header}\n${formattedBody}${permNote}`;
+      const text = `${header}\n${formattedBody}${permNote}${noteSuffix()}`;
       return {
         header,
         text,
+        ...noteFit(),
         contentResult:
           res.files.length > 0
             ? {
@@ -3594,15 +3360,15 @@ async function executeSingleQuery(
   }
 }
 
-export type SearchEngineMode = "auto" | "rg" | "node";
+export type SearchEngineMode = "auto" | "rg" | "node" | "fff";
 
 /**
- * Normalizes `AGY_FAST_SEARCH_ENGINE` (`auto` | `rg` | `node`).
+ * Normalizes `AGY_FAST_SEARCH_ENGINE` (`auto` | `rg` | `node` | `fff`).
  * Unset or unrecognized values fail open to `"auto"`.
  */
 export function parseSearchEngineMode(raw: string | undefined): SearchEngineMode {
   const norm = (raw ?? "").trim().toLowerCase();
-  if (norm === "node" || norm === "rg" || norm === "auto") {
+  if (norm === "node" || norm === "rg" || norm === "auto" || norm === "fff") {
     return norm;
   }
   return "auto";
@@ -3706,6 +3472,8 @@ export async function runBatchSearch(
       q.type === "related",
   );
   const engineMode = parseSearchEngineMode(process.env.AGY_FAST_SEARCH_ENGINE);
+  const useFff =
+    engineMode === "fff" && !isFffDisabledForOneShotCli() && !options.forceNodeFallback;
   const useRg =
     engineMode !== "node" &&
     needsTextSearch &&
@@ -3761,7 +3529,9 @@ export async function runBatchSearch(
   };
 
   const executed = await Promise.all(
-    queries.map((q, idx) => executeSingleQuery(q, idx, baseCwd, useRg, budget)),
+    queries.map((q, idx) =>
+      executeSingleQuery(q, idx, baseCwd, useRg, budget, useFff ? "fff" : "auto"),
+    ),
   );
 
   const separator = "\n\n";
@@ -3811,8 +3581,18 @@ export async function runBatchSearch(
         if (rawCharLens[idx]! <= charBudget && rawByteLens[idx]! <= byteBudget) {
           return ex.text;
         }
+        // The fff fallback diagnostic is one short sanitized line and must survive every
+        // fitted branch under the shared output cap.
+        const note = ex.fitNote ?? "";
+        const noteChars = note.length;
+        const noteBytes = Buffer.byteLength(note, "utf8");
+        const hasRoomForNote = charBudget > noteChars && byteBudget > noteBytes;
+        const fittedChars = hasRoomForNote ? charBudget - noteChars : charBudget;
+        const fittedBytes = hasRoomForNote ? byteBudget - noteBytes : byteBudget;
         if (ex.customFit) {
-          return ex.customFit(charBudget, byteBudget) ?? ex.text;
+          const fitted = ex.customFit(fittedChars, fittedBytes);
+          if (fitted === null) return ex.text;
+          return hasRoomForNote ? `${fitted}${note}` : fitted;
         }
         if (!ex.contentResult) {
           return ex.text;
@@ -3820,7 +3600,7 @@ export async function runBatchSearch(
         const permNote = ex.contentResult.permissionDenied ? PERMISSION_DENIED_WARNING : "";
         const permNoteBytes = permNote ? Buffer.byteLength(permNote, "utf8") : 0;
         const reservePerm = Boolean(
-          permNote && charBudget > permNote.length && byteBudget > permNoteBytes,
+          permNote && fittedChars > permNote.length && fittedBytes > permNoteBytes,
         );
         const budgeted = formatBudgetedContentSection({
           header: ex.header,
@@ -3828,10 +3608,11 @@ export async function runBatchSearch(
           totalMatches: ex.contentResult.totalMatches,
           maxResultsTruncated: ex.contentResult.truncated,
           contextLines: ex.contentResult.contextLines,
-          charBudget: reservePerm ? charBudget - permNote.length : charBudget,
-          byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget,
+          charBudget: reservePerm ? fittedChars - permNote.length : fittedChars,
+          byteBudget: reservePerm ? fittedBytes - permNoteBytes : fittedBytes,
         });
-        if (budgeted !== null) return reservePerm ? `${budgeted}${permNote}` : budgeted;
+        const suffix = `${reservePerm ? permNote : ""}${hasRoomForNote ? note : ""}`;
+        if (budgeted !== null) return `${budgeted}${suffix}`;
         if (ex.contentResult.contextLines > 0) {
           const matchOnlyFiles: FileMatches[] = ex.contentResult.files
             .map((fm) => ({
@@ -3844,7 +3625,7 @@ export async function runBatchSearch(
               matchOnlyFiles,
               ex.contentResult.totalMatches,
               ex.contentResult.truncated,
-            )}${permNote}`;
+            )}${suffix}`;
           }
         }
         return ex.text;
@@ -3933,23 +3714,4 @@ export async function runBatchSearch(
     text: renderWithOptionalTip(maxChars, maxBytes, wasTruncated),
     isError: allSchemaErrors,
   };
-}
-
-function globTargetsDir(glob: string, dir: string): boolean {
-  const normalized = glob
-    .replace(/\\/g, "/")
-    .replace(/(^|[,{])(?:\.\/)+/g, "$1");
-  const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?:^|[/,{])${escaped}(?:$|[/},])`).test(normalized);
-}
-
-function clampInt(val: unknown, min: number, max: number, fallback = min): number {
-  const num =
-    typeof val === "number"
-      ? val
-      : typeof val === "string" && val.trim() !== ""
-        ? Number(val)
-        : NaN;
-  if (!Number.isFinite(num)) return fallback;
-  return Math.max(min, Math.min(max, Math.trunc(num)));
 }
