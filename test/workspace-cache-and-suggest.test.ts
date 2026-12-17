@@ -515,6 +515,65 @@ describe("path-suggest", () => {
       }
     });
   });
+
+  it("fails closed on non-ENOENT ancestor errors, allows ..-prefixed filenames, and handles Windows drive/dir casing in Tier 1", async () => {
+    clearWorkspaceCaches();
+    await withTempDir(async (outer) => {
+      const ws = path.join(outer, "ws");
+      const outside = path.join(outer, "outside");
+      await fs.mkdir(ws, { recursive: true });
+      await fs.mkdir(outside, { recursive: true });
+      await fs.writeFile(path.join(ws, "credential.env"), "LOCAL=1\n");
+      await fs.writeFile(path.join(ws, "blocker-file"), "not-a-dir\n");
+      await fs.writeFile(path.join(ws, "..config.ts"), "export const dotdot = true;\n");
+      await fs.writeFile(path.join(ws, "snapshot.ts"), "export const snap = true;\n");
+      await fs.writeFile(path.join(outside, "secret.txt"), "SECRET=1\n");
+
+      // Non-ENOENT ancestor error (e.g. ENOTDIR through regular file) must fail closed without Tier 2 fallback
+      assert.deepEqual(
+        await suggestSimilarPaths(path.join(ws, "blocker-file", "sub", "credential.env"), ws),
+        [],
+      );
+
+      // Symlink-to-outside-file used as an ancestor dir must fail closed without leaking workspace siblings
+      let symlinkCreated = false;
+      try {
+        await fs.symlink(
+          path.join(outside, "secret.txt"),
+          path.join(ws, "escape-link"),
+          "file",
+        );
+        symlinkCreated = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "EPERM" && code !== "EACCES") throw err;
+      }
+      if (symlinkCreated) {
+        assert.deepEqual(
+          await suggestSimilarPaths(path.join(ws, "escape-link", "sub", "credential.env"), ws),
+          [],
+        );
+      }
+
+      // ..-prefixed filenames inside workspace root are valid targets, not '..' parent escapes
+      const dotdotSuggestions = await suggestSimilarPaths(path.join(ws, "..confg.ts"), ws);
+      assert.ok(
+        dotdotSuggestions.includes("..config.ts"),
+        `expected ..config.ts in ${JSON.stringify(dotdotSuggestions)}`,
+      );
+
+      // Windows drive-letter casing difference still hits Tier 1 without falling back to Tier 2
+      if (process.platform === "win32") {
+        clearWorkspaceCaches();
+        const altWs =
+          (ws[0] === ws[0]!.toUpperCase() ? ws[0]!.toLowerCase() : ws[0]!.toUpperCase()) +
+          ws.slice(1);
+        const winSuggestions = await suggestSimilarPaths(path.join(altWs, "snapshott.ts"), ws);
+        assert.deepEqual(winSuggestions, ["snapshot.ts"]);
+        assert.equal(getCachedWorkspaceFileIndex(ws), null);
+      }
+    });
+  });
 });
 
 describe("snapshot nested rules index", () => {

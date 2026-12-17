@@ -28,7 +28,12 @@ export interface PathSuggestOptions {
 
 function isWithinResolvedDir(rootDir: string, candidatePath: string): boolean {
   const rel = path.relative(rootDir, candidatePath);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isSameOrWithinResolvedDir(rootDir: string, candidatePath: string): boolean {
+  const rel = path.relative(rootDir, candidatePath);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function stripExt(name: string): string {
@@ -255,14 +260,16 @@ async function resolveNearestAncestorRealpath(
 ): Promise<{ exactExists: boolean; realPath: string } | null> {
   let cur = startDir;
   let exact = true;
-  while (cur === resolvedCwd || isWithinResolvedDir(resolvedCwd, cur)) {
+  while (isSameOrWithinResolvedDir(resolvedCwd, cur)) {
     try {
       const rp = await fs.realpath(cur);
+      const st = await fs.stat(rp);
+      if (!st.isDirectory()) return null;
       return { exactExists: exact, realPath: rp };
     } catch (err) {
       if (!isEnoentError(err)) return null;
       exact = false;
-      if (cur === resolvedCwd) return null;
+      if (path.relative(resolvedCwd, cur) === "") return null;
       const next = path.dirname(cur);
       if (next === cur) return null;
       cur = next;
@@ -315,11 +322,7 @@ export async function suggestSimilarPaths(
   // Abort immediately on boundary escape without falling through to Tier 2.
   const parentDir = path.dirname(resolvedTarget);
   const ancestorInfo = await resolveNearestAncestorRealpath(parentDir, resolvedCwd);
-  if (
-    ancestorInfo &&
-    ancestorInfo.realPath !== realCwd &&
-    !isWithinResolvedDir(realCwd, ancestorInfo.realPath)
-  ) {
+  if (!ancestorInfo || !isSameOrWithinResolvedDir(realCwd, ancestorInfo.realPath)) {
     return [];
   }
 

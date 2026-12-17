@@ -6401,7 +6401,11 @@ var GENERIC_TOKENS = /* @__PURE__ */ new Set([
 ]);
 function isWithinResolvedDir(rootDir, candidatePath) {
   const rel = path6.relative(rootDir, candidatePath);
-  return rel !== "" && !rel.startsWith("..") && !path6.isAbsolute(rel);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path6.sep}`) && !path6.isAbsolute(rel);
+}
+function isSameOrWithinResolvedDir(rootDir, candidatePath) {
+  const rel = path6.relative(rootDir, candidatePath);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path6.sep}`) && !path6.isAbsolute(rel);
 }
 function stripExt(name) {
   const idx = name.lastIndexOf(".");
@@ -6561,14 +6565,16 @@ async function resolveSafeSymlinkCandidate(absEntryPath, realCwd, allowDirs) {
 async function resolveNearestAncestorRealpath(startDir, resolvedCwd) {
   let cur = startDir;
   let exact = true;
-  while (cur === resolvedCwd || isWithinResolvedDir(resolvedCwd, cur)) {
+  while (isSameOrWithinResolvedDir(resolvedCwd, cur)) {
     try {
       const rp = await fs6.realpath(cur);
+      const st = await fs6.stat(rp);
+      if (!st.isDirectory()) return null;
       return { exactExists: exact, realPath: rp };
     } catch (err) {
       if (!isEnoentError(err)) return null;
       exact = false;
-      if (cur === resolvedCwd) return null;
+      if (path6.relative(resolvedCwd, cur) === "") return null;
       const next = path6.dirname(cur);
       if (next === cur) return null;
       cur = next;
@@ -6602,7 +6608,7 @@ async function suggestSimilarPaths(absTargetPath, baseCwd, options = {}) {
   }
   const parentDir = path6.dirname(resolvedTarget);
   const ancestorInfo = await resolveNearestAncestorRealpath(parentDir, resolvedCwd);
-  if (ancestorInfo && ancestorInfo.realPath !== realCwd && !isWithinResolvedDir(realCwd, ancestorInfo.realPath)) {
+  if (!ancestorInfo || !isSameOrWithinResolvedDir(realCwd, ancestorInfo.realPath)) {
     return [];
   }
   const tier1Candidates = [];
