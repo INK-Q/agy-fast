@@ -2359,4 +2359,93 @@ rl.on("line", (line) => {
     );
     assert.ok(!afterBackup.includes(COMPACT_RULES_MARKER));
   });
+
+  it("refuses updating unmanaged directories and symlinked subdirectories or files", async () => {
+    const cleanHome = path.join(rootTmp, "home-guard-unmanaged");
+    const makeGuardEnv = (name: string) => ({
+      ...process.env,
+      HOME: cleanHome,
+      USERPROFILE: cleanHome,
+      AGY_FAST_CACHE_DIR: path.join(rootTmp, `guard-cache-${name}`),
+    });
+
+    // 1. Arbitrary unmanaged directory without plugin.json
+    const unmanagedDir = path.join(rootTmp, "unmanaged-dir");
+    await fs.mkdir(unmanagedDir, { recursive: true });
+    await fs.writeFile(path.join(unmanagedDir, "README.md"), "keep-me\n", "utf8");
+    const unmanagedRes = await runPluginUpdate({
+      pluginDir: unmanagedDir,
+      repoUrl: originRepoUrl,
+      env: makeGuardEnv("unmanaged"),
+    });
+    assert.equal(unmanagedRes.status, "error");
+    assert.match(unmanagedRes.message, /unmanaged|plugin\.json/i);
+    assert.equal(await fs.readFile(path.join(unmanagedDir, "README.md"), "utf8"), "keep-me\n");
+    await assert.rejects(fs.access(path.join(unmanagedDir, "plugin.json")));
+
+    // 2. Foreign plugin directory (plugin.json belonging to another plugin)
+    const foreignDir = path.join(rootTmp, "foreign-plugin");
+    await fs.mkdir(foreignDir, { recursive: true });
+    await fs.writeFile(
+      path.join(foreignDir, "plugin.json"),
+      JSON.stringify({ name: "other-plugin", version: "0.1.0" }, null, 2),
+      "utf8",
+    );
+    const foreignRes = await runPluginUpdate({
+      pluginDir: foreignDir,
+      repoUrl: originRepoUrl,
+      env: makeGuardEnv("foreign"),
+    });
+    assert.equal(foreignRes.status, "error");
+    assert.match(foreignRes.message, /unmanaged|agy-fast/i);
+    const foreignManifest = JSON.parse(await fs.readFile(path.join(foreignDir, "plugin.json"), "utf8"));
+    assert.equal(foreignManifest.name, "other-plugin");
+
+    // 3. Copied agy-fast install with rules/ replaced by a symlink/junction outside pluginDir
+    const linkDirType = process.platform === "win32" ? "junction" : "dir";
+    const symlinkSubdirPlugin = path.join(rootTmp, "symlink-rules-plugin");
+    await copyRuntimeFixture(symlinkSubdirPlugin, "0.2.0", "symlink-rules-0.2.0");
+    await fs.rm(path.join(symlinkSubdirPlugin, "rules"), { recursive: true, force: true });
+    const outsideRulesDir = path.join(rootTmp, "outside-rules");
+    await fs.mkdir(outsideRulesDir, { recursive: true });
+    await fs.writeFile(path.join(outsideRulesDir, "AGENTS.md"), "outside-keep\n", "utf8");
+    await fs.symlink(outsideRulesDir, path.join(symlinkSubdirPlugin, "rules"), linkDirType);
+
+    const symlinkRulesRes = await runPluginUpdate({
+      pluginDir: symlinkSubdirPlugin,
+      repoUrl: originRepoUrl,
+      env: makeGuardEnv("symlink-rules"),
+    });
+    assert.equal(symlinkRulesRes.status, "error");
+    assert.match(symlinkRulesRes.message, /symbolic link/i);
+    assert.equal(await fs.readFile(path.join(outsideRulesDir, "AGENTS.md"), "utf8"), "outside-keep\n");
+    assert.equal(await readInstalledVersion(symlinkSubdirPlugin), "0.2.0");
+
+    // 4. Copied agy-fast install with compact rulesProfile and scripts/ replaced by a symlink/junction
+    const symlinkScriptsPlugin = path.join(rootTmp, "symlink-scripts-plugin");
+    await copyRuntimeFixture(symlinkScriptsPlugin, "0.2.0", "symlink-scripts-0.2.0");
+    await fs.rm(path.join(symlinkScriptsPlugin, "scripts"), { recursive: true, force: true });
+    const outsideScriptsDir = path.join(rootTmp, "outside-scripts");
+    await fs.mkdir(outsideScriptsDir, { recursive: true });
+    await fs.symlink(outsideScriptsDir, path.join(symlinkScriptsPlugin, "scripts"), linkDirType);
+
+    const compactHome = path.join(rootTmp, "home-guard-compact");
+    const compactPaths = getUpdaterPaths({ ...makeGuardEnv("symlink-scripts"), HOME: compactHome, USERPROFILE: compactHome });
+    await fs.mkdir(path.dirname(compactPaths.configFile), { recursive: true });
+    await fs.writeFile(compactPaths.configFile, JSON.stringify({ rulesProfile: "compact" }), "utf8");
+
+    const symlinkScriptsRes = await runPluginUpdate({
+      pluginDir: symlinkScriptsPlugin,
+      repoUrl: originRepoUrl,
+      env: {
+        ...makeGuardEnv("symlink-scripts"),
+        HOME: compactHome,
+        USERPROFILE: compactHome,
+      },
+    });
+    assert.equal(symlinkScriptsRes.status, "error");
+    assert.match(symlinkScriptsRes.message, /symbolic link/i);
+    await assert.rejects(fs.access(path.join(outsideScriptsDir, ".rules-default.md")));
+    assert.equal(await readInstalledVersion(symlinkScriptsPlugin), "0.2.0");
+  });
 });
