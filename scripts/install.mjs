@@ -2011,18 +2011,20 @@ function renderWindowsPs1Shim(targetScriptPath, nodeExecutable = null) {
   ];
   if (pinNode) {
     lines.push(`$nodeBin = ${toWindowsPs1StringExpr(rawNode)}`);
-    lines.push("if (-not (Test-Path -LiteralPath $nodeBin)) { $nodeBin = 'node' }");
+    lines.push("if (-not (Test-Path -LiteralPath $nodeBin -PathType Leaf)) { $nodeBin = 'node' }");
   } else {
     lines.push("$nodeBin = 'node'");
   }
   lines.push(`$target = ${toWindowsPs1StringExpr(raw)}`);
+  lines.push("$global:LASTEXITCODE = $null");
   lines.push("if ($MyInvocation.ExpectingInput) {");
   lines.push("  $OutputEncoding = [System.Text.UTF8Encoding]::new($false)");
   lines.push("  $input | & $nodeBin $target @args");
   lines.push("} else {");
   lines.push("  & $nodeBin $target @args");
   lines.push("}");
-  lines.push("exit $LASTEXITCODE");
+  lines.push("if ($null -eq $global:LASTEXITCODE) { exit 1 }");
+  lines.push("exit $global:LASTEXITCODE");
   lines.push("");
   return lines.join("\r\n");
 }
