@@ -10751,6 +10751,29 @@ function stripLeadingCLikeAttributes(code) {
       pos = k;
       continue;
     }
+    if (code.startsWith("__attribute__", pos) && (pos + 13 >= len || !isIdentPartCode(code.charCodeAt(pos + 13)))) {
+      let nextPos = pos + 13;
+      while (nextPos < len && isSpaceCode(code.charCodeAt(nextPos))) nextPos++;
+      if (nextPos < len && code[nextPos] === "(") {
+        let pDepth = 0;
+        let closed = false;
+        for (let m = nextPos; m < len; m++) {
+          if (code[m] === "(") pDepth++;
+          else if (code[m] === ")") {
+            pDepth--;
+            if (pDepth === 0) {
+              pos = m + 1;
+              closed = true;
+              break;
+            }
+          }
+        }
+        if (!closed) {
+          return { rest: "", offset: len };
+        }
+        continue;
+      }
+    }
     break;
   }
   return { rest: code.slice(pos), offset: pos };
@@ -10844,7 +10867,7 @@ function isCallableNameBeforeParen(code, parenIdx) {
   }
   return !CLIKE_MODIFIERS.has(word);
 }
-function matchCLikeCallableHeader(code, inTypeScope, currentTypeName) {
+function matchCLikeCallableHeader(code, inTypeScope, currentTypeName, allowBareReturnType = false) {
   const trimmed = code.trimStart();
   if (!trimmed || trimmed.startsWith("}") || trimmed.startsWith(";") || trimmed.startsWith(":")) {
     return null;
@@ -10925,8 +10948,9 @@ function matchCLikeCallableHeader(code, inTypeScope, currentTypeName) {
   const isDestructor = rawName.startsWith("~") || rawName.includes("::~");
   const isQualifiedCtor = !isDestructor && parts.length >= 2 && parts[parts.length - 1] === parts[parts.length - 2];
   const isInClassCtor = !isDestructor && inTypeScope && currentTypeName !== null && rawName === currentTypeName;
-  if (rem.length === 0) {
-    if (!isDestructor && !isQualifiedCtor && !isInClassCtor) {
+  const isBareOrPtrOnly = rem.length === 0 || allowBareReturnType && /^[*&\s]+$/.test(rem);
+  if (isBareOrPtrOnly) {
+    if (!isDestructor && !isQualifiedCtor && !isInClassCtor && !allowBareReturnType) {
       return null;
     }
   } else {
@@ -11088,16 +11112,54 @@ function findCLikeKwFuncEnd(lines, startIdx, afterNameColInScanCode, firstLineSc
   }
   return { endLine: lastSigLine, hasBrace: false };
 }
+var CLIKE_RETURN_LINE_EXCLUDED_LEAD = new Set(
+  "return goto break continue else case default do try catch throw delete typedef using namespace friend static_assert".split(
+    " "
+  )
+);
+function isCppTypeDefinitionLine(code, matchEnd, lines, lineIdx) {
+  const after = code.slice(matchEnd).trim();
+  if (after.length > 0) {
+    if (after.startsWith("{") || after.startsWith(":") || after.startsWith("[[") || /^(?:final|alignas|__attribute__)\b/.test(after)) {
+      return true;
+    }
+    return false;
+  }
+  const peekState = createCLikeScanState();
+  const limit = Math.min(lines.length, lineIdx + 5);
+  for (let j = lineIdx + 1; j < limit; j++) {
+    const peek = scanCLikeLine(lines[j], peekState);
+    if (peek.isPreprocessor) continue;
+    const t = peek.code.trim();
+    if (!t) continue;
+    return t.startsWith("{") || t.startsWith(":");
+  }
+  return false;
+}
+function isStandaloneCppReturnTypeLine(code) {
+  const trimmed = code.trim();
+  if (!trimmed || trimmed.length > 256) return false;
+  if (/[;{}()=?,]/.test(trimmed) || trimmed.endsWith(":")) return false;
+  const cleaned = trimmed.replace(/^extern\s+"C"\s*/, "").trim();
+  if (!cleaned || !/[A-Za-z_]/.test(cleaned)) return false;
+  if (!/^[A-Za-z0-9_:*&<>[\]\s]+$/.test(cleaned)) return false;
+  const leadWord = /^([A-Za-z_]\w*)/.exec(cleaned)?.[1];
+  if (leadWord && CLIKE_RETURN_LINE_EXCLUDED_LEAD.has(leadWord)) return false;
+  return true;
+}
 function extractCLikeSymbols(lines, dialect = "c-cpp") {
   const symbols = [];
   const state = createCLikeScanState();
   const namespaceRe = /^\s*(?:inline\s+)?namespace\s+([A-Za-z_][\w:.]*)\s*(\{|;|$)/;
   const typedefBlockRe = /^\s*typedef\s+(struct|enum|union)(?:\s+([A-Za-z_]\w*))?\s*\{/;
-  const typeRe = /^\s*(?:(?:public|private|protected|internal|file|fileprivate|static|final|abstract|sealed|data|open|export|partial|readonly|unsafe|ref|actor)\s+)*(?:(record)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(enum)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(class|interface|struct|protocol)\s+([A-Za-z_]\w*))/;
-  const bareForwardDeclRe = /^\s*(?:class|struct)\s+[A-Za-z_]\w*\s*;/;
+  const typeRe = /^\s*(?:(?:public|private|protected|internal|file|fileprivate|static|final|abstract|sealed|data|open|export|partial|readonly|unsafe|ref|actor)\s+)*(?:(record)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(enum)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(class|interface|struct|union|protocol)\s+([A-Za-z_]\w*))/;
+  const bareForwardDeclRe = /^\s*(?:class|struct|union)\s+[A-Za-z_]\w*\s*;/;
   const activeContainers = [];
   let bodyEndLine = -1;
   let pendingTemplateStartLine = null;
+  let pendingAttrStartLine = null;
+  let pendingReturnStartLine = null;
+  let pendingReturnLastLine = -1;
   let templateAngleDepth = 0;
   for (let i = 0; i < lines.length; i++) {
     const ln = i + 1;
@@ -11133,6 +11195,9 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
     for (let pass = 0; pass < 4; pass++) {
       const attr = stripLeadingCLikeAttributes(code);
       if (attr.offset > 0) {
+        if (dialect === "c-cpp" && pendingAttrStartLine === null) {
+          pendingAttrStartLine = pendingTemplateStartLine ?? ln;
+        }
         code = attr.rest;
         codeOffset += attr.offset;
         if (!code.trim()) {
@@ -11164,7 +11229,10 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
       break;
     }
     if (consumedPrefixOnly || !code.trim()) continue;
-    const symStartLine = pendingTemplateStartLine ?? ln;
+    if (pendingReturnStartLine !== null && ln - pendingReturnLastLine > 2) {
+      pendingReturnStartLine = null;
+    }
+    const symStartLine = pendingTemplateStartLine ?? pendingAttrStartLine ?? ln;
     const curDepth = Math.min(2, activeContainers.length);
     const inTypeScope = activeContainers.some((c) => c.kind === "type");
     const currentTypeName = [...activeContainers].reverse().find((c) => c.kind === "type")?.name ?? null;
@@ -11172,6 +11240,8 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
     const nm = namespaceRe.exec(code);
     if (nm && nm[1]) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       const normalizedNs = nm[1];
       if (nm[2] === ";") {
         symbols.push({
@@ -11203,6 +11273,8 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
     const tdm = typedefBlockRe.exec(code);
     if (tdm && tdm[1]) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       const blk = findCLikeBlockEnd(lines, i);
       const aliasMatch = /\}\s*([A-Za-z_]\w*)\s*;/.exec(blk.closeLineCode);
       const tdName = aliasMatch?.[1] || tdm[2];
@@ -11219,13 +11291,17 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
     }
     if (bareForwardDeclRe.test(code)) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       continue;
     }
     const tm = typeRe.exec(code);
     const typeKind = tm?.[1] || tm?.[3] || tm?.[5];
     const typeName = tm?.[2] || tm?.[4] || tm?.[6];
-    if (typeKind && typeName) {
+    if (typeKind && typeName && (dialect !== "c-cpp" || isCppTypeDefinitionLine(code, tm[0].length, lines, i))) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       const blk = findCLikeBlockEnd(lines, i);
       symbols.push({
         kind: typeKind,
@@ -11246,6 +11322,8 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
     const kwFunc = matchCLikeKwFuncHeader(code);
     if (kwFunc) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       const blk = findCLikeKwFuncEnd(
         lines,
         i,
@@ -11265,7 +11343,8 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
       }
       continue;
     }
-    const cm = matchCLikeCallableHeader(code, inTypeScope, currentTypeName);
+    const allowBareReturn = dialect === "c-cpp" && pendingReturnStartLine !== null;
+    const cm = matchCLikeCallableHeader(code, inTypeScope, currentTypeName, allowBareReturn);
     if (cm) {
       const allowCxxInitList = dialect === "c-cpp" && cm.isConstructor;
       const endLine = findCLikeCallableBodyEnd(
@@ -11276,12 +11355,15 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
         allowCxxInitList
       );
       if (endLine !== null) {
+        const fnStartLine = pendingReturnStartLine ?? symStartLine;
         pendingTemplateStartLine = null;
+        pendingAttrStartLine = null;
+        pendingReturnStartLine = null;
         const isMethod = inTypeScope || cm.name.includes("::");
         symbols.push({
           kind: isMethod ? "method" : "function",
           name: cm.name,
-          startLine: symStartLine,
+          startLine: fnStartLine,
           endLine,
           depth: curDepth
         });
@@ -11289,7 +11371,16 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
         continue;
       }
     }
+    if (dialect === "c-cpp" && isStandaloneCppReturnTypeLine(code)) {
+      if (pendingReturnStartLine === null) {
+        pendingReturnStartLine = symStartLine;
+      }
+      pendingReturnLastLine = ln;
+      continue;
+    }
     pendingTemplateStartLine = null;
+    pendingAttrStartLine = null;
+    pendingReturnStartLine = null;
   }
   return symbols;
 }
