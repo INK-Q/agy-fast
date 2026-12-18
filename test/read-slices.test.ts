@@ -4002,4 +4002,101 @@ describe("read_slices", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("extracts multi-line C/C++ return-type functions without misclassifying struct variables or struct-pointer return types", () => {
+    const cDoc = [
+      "struct host_state {", // 1
+      "  int active;", // 2
+      "};", // 3
+      "", // 4
+      "union raw_val {", // 5
+      "  int i;", // 6
+      "  double d;", // 7
+      "};", // 8
+      "", // 9
+      "static struct host_state g_state = { 0 };", // 10 (variable, not struct def)
+      "static struct host_state *g_ptr;", // 11 (variable, not struct def)
+      "", // 12
+      "static void", // 13 (prototype, skipped)
+      "forward_proto(int x);", // 14
+      "", // 15
+      "static void", // 16
+      "host_close_windows(int count)", // 17
+      "{", // 18
+      "  if (count > 0) {", // 19
+      "    g_state.active = 0;", // 20
+      "  }", // 21
+      "}", // 22
+      "", // 23
+      "static struct host_state *", // 24
+      "host_get_state(void)", // 25
+      "{", // 26
+      "  return &g_state;", // 27
+      "}", // 28
+      "", // 29
+      "static const char", // 30
+      "*host_label(void)", // 31
+      "{", // 32
+      '  return "panel";', // 33
+      "}", // 34
+      "", // 35
+      '__attribute__((visibility("default"))) const char *', // 36
+      "host_export_call(const char *cmd)", // 37
+      "{", // 38
+      "  return cmd;", // 39
+      "}", // 40
+      "", // 41
+      "struct host_state *host_inline_ptr(void) {", // 42
+      "  return g_ptr;", // 43
+      "}", // 44
+      "", // 45
+      "__attribute__((constructor))", // 46
+      "static void", // 47
+      "host_ctor(void)", // 48
+      "{", // 49
+      "  g_state.active = 1;", // 50
+      "}", // 51
+    ].join("\n");
+
+    assert.deepEqual(
+      extractSymbols("panel-host.c", cDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "struct:host_state:1-3:d0",
+        "union:raw_val:5-8:d0",
+        "function:host_close_windows:16-22:d0",
+        "function:host_get_state:24-28:d0",
+        "function:host_label:30-34:d0",
+        "function:host_export_call:36-40:d0",
+        "function:host_inline_ptr:42-44:d0",
+        "function:host_ctor:46-51:d0",
+      ],
+    );
+
+    const skel = extractSkeleton("panel-host.c", cDoc);
+    assert.match(skel, /static void\nhost_close_windows\(int count\) \{ \.\.\. \} \/\/ L16-L22/);
+    assert.match(skel, /static struct host_state \*\nhost_get_state\(void\) \{ \.\.\. \} \/\/ L24-L28/);
+
+    const cppMultiline = [
+      "template <typename T>", // 1
+      "static inline const T *", // 2
+      "find_item(const T *arr, int n)", // 3
+      "{", // 4
+      "  return n > 0 ? arr : nullptr;", // 5
+      "}", // 6
+    ].join("\n");
+
+    assert.deepEqual(
+      extractSymbols("find.hpp", cppMultiline).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      ["function:find_item:1-6:d0"],
+    );
+
+    const t0 = performance.now();
+    const advC = `__attribute__(${"(".repeat(2000)}${")".repeat(2000)}) ${"a".repeat(20000)}\nfoo() {}`;
+    extractSymbols("adv.c", advC);
+    assert.ok(performance.now() - t0 < 200, "multi-line C attribute path stayed linear-time");
+  });
 });
