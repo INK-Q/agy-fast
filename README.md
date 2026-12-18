@@ -183,7 +183,7 @@ Empirical analysis of **55 real Antigravity sessions** (**8,446 LLM turns**, **1
 | :--- | :--- | :--- |
 | **Plugin Manifest** | [`plugin.json`](plugin.json) | Standard Antigravity manifest; passes `agy plugin validate --strict` |
 | **Local Stdio MCP Server** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | Persistent local process exposing 5 eagerly loaded composite tools (`"eager": true`) under `agy-fast_fast` |
-| **Startup Snapshot Hook** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | Runs once on `SessionStart` (`~35–50 ms`, `250 ms` scan circuit-breaker + OS/home-dir skip list), emitting a `≤1.5 KB` workspace snapshot |
+| **Startup Snapshot & Swarm Hook** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | Runs once on `SessionStart` (`~35–50 ms`, `250 ms` scan circuit-breaker + OS/home-dir skip list), emitting a `≤1.5 KB` workspace snapshot and optional **Beta** Swarm Worker CLI injection into `<workspace>/GEMINI.md` (`--swarm-rules on`) |
 | **Routing & Hygiene Rules** | [`rules/AGENTS.md`](rules/AGENTS.md) | Compact (`~6.3 KB`) routing guide with inlined schemas (supports user-owned `rules/AGENTS.local.md` with `trigger: always_on` frontmatter, preserved across updates) |
 | **Background Update Checker** | [`dist/updater.mjs`](dist/updater.mjs) | Detached 4 h release checker (**`notify`-only by default**; optional opt-in `auto` with staged MCP smoke verification) |
 | **Offline Benchmark CLI** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | Local `transcript.jsonl` analyzer and before/after A/B comparator |
@@ -322,6 +322,31 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 
 </details>
 
+## Swarm Worker CLI Acceleration (Beta)
+
+> **Beta feature (`v0.4.0+`):** Currently opt-in via `--swarm-rules on` while we gather cross-repo feedback (planned to graduate to enabled-by-default in an upcoming release). Feedback and edge-case reports are welcome in Issues.
+
+Antigravity strips **plugin** components (`plugins/*/rules/`, MCP servers, hooks, and skills) when spawning `/swarm` workers, while still loading **workspace `GEMINI.md`** into every worker's `<user_rules>`. Without workspace CLI guidance, Swarm workers fall back to serial `rg`/`grep`/`edit_file` loops even when the coordinator has `agy-fast` installed.
+
+`agy-fast` bridges this with **direct `--cli` mode** + **automatic `SessionStart` injection into `<workspace>/GEMINI.md`**:
+
+- **Automatic `SessionStart` injection:** Once enabled (`config --swarm-rules on`), starting a new main session writes a compact (~926 B) marker-fenced `<!-- agy-fast:swarm-cli:start -->` block into `<workspace>/GEMINI.md`. Every Swarm worker spawned in that workspace automatically inherits `agy-fast-mcp --cli` (when installed with `--bin-shim`) or falls back to `node "<plugin>/dist/mcp-server.mjs" --cli`.
+- **Git-safe by design:**
+  - In Git repositories without a `GEMINI.md`, `agy-fast` writes `/GEMINI.md` into a managed block in `<gitCommonDir>/info/exclude` *before* creating `GEMINI.md` — keeping `git status` clean and preventing accidental `git add -A` commits.
+  - If `<workspace>/GEMINI.md` is **already tracked by Git**, injection is skipped automatically so your working tree is never dirtied.
+  - Refuses `$HOME`, filesystem root, plugin directories, `~/.gemini`, symlinks, binary/UTF-16 files, and files that would exceed Antigravity's 24,000 B rule cap.
+- **Clean removal:** Running `config --swarm-rules off`, `config --reset`, or `uninstall` strips the managed block from all tracked workspaces (deleting `GEMINI.md` only if `agy-fast` created it and no user content was added) and removes the managed `.git/info/exclude` entry.
+
+```bash
+# Enable Swarm Worker CLI auto-injection (Beta) and expose `agy-fast-mcp` on PATH
+node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs install --bin-shim --swarm-rules on
+
+# Disable & cleanly remove managed workspace GEMINI.md blocks anytime
+node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules off
+```
+
+> **Note:** Workers spawned with `workspace: "branch"` (fresh `git clone`) do not copy untracked `.git/info/exclude` files; those workers are still covered by coordinator briefs (`rules/AGENTS.md` Rule 6 / `agy-fast swarm-brief`).
+
 ## Updates, Diagnostics, and Uninstall
 
 ### Day-to-Day CLI Reference
@@ -334,7 +359,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | **Interactive update / skip a version** *(`[y]es/[n]o/[s]kip`, or `none` to clear)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --prompt` *(or `update --skip-version <ver\|none>`)* |
 | **Enable / configure auto-update** *(`auto` \| `notify` [default] \| `off`)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update auto` *(or `--auto-update notify --interval 24`)* |
 | **Switch MCP tool loading / edits format / rules profile** *(`--tool-loading eager\|lazy`, `--edits-format auto\|array\|string`, `--rules-profile default\|compact`; preserved across updates)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --rules-profile compact` *(or `--tool-loading lazy` / `--edits-format array`)* |
-| **Auto-inject Swarm Worker CLI rules (`GEMINI.md`)** *(opt-in via `SessionStart`; git-safe via `.git/info/exclude`, skips tracked `GEMINI.md`, auto-cleaned on `off`/`uninstall`)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules on` *(pair with `install --bin-shim` for `agy-fast-mcp` on `PATH`)* |
+| **Auto-inject Swarm Worker CLI rules (`GEMINI.md`, Beta)** *(opt-in via `SessionStart`; git-safe via `.git/info/exclude`, skips tracked `GEMINI.md`, auto-cleaned on `off`/`uninstall`)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules on` *(pair with `install --bin-shim` for `agy-fast-mcp` on `PATH`)* |
 | **Direct CLI mode** *(for Swarm workers & non-MCP scripts)* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **Standalone MCP stdio server** *(standard MCP hosts; forwards `--tools`, `--schema-compat=minimal`, `--cli`)* | `npx -y agy-fast mcp` *(or `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`)* |
 | **Generate MCP config / generic rules** *(`--host mcp-only\|json\|generic\|antigravity`, `--tools`, `--rules`)* | `npx -y agy-fast mcp-config --rules` *(or `node .../scripts/install.mjs mcp-config`)* |

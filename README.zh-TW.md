@@ -183,7 +183,7 @@ node scripts/install.mjs install --project /path/to/your-repo
 | :--- | :--- | :--- |
 | **原生外掛清單** | [`plugin.json`](plugin.json) | 符合官方規範的中繼資料，通過 `agy plugin validate --strict` 零警告驗證 |
 | **本機常駐 MCP 服務** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | 在本機常駐執行，在 `agy-fast_fast` 下以急載入（`"eager": true`）暴露 5 個強型別合併工具 |
-| **工作階段啟動快照鉤子** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | 僅在 `SessionStart` 執行一次（`~35–50 ms`，內建 `250 ms` 掃描熔斷與系統/使用者目錄黑名單），注入 `≤1.5 KB` 專案/Git/目錄快照 |
+| **工作階段啟動快照與 Swarm 鉤子** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | 僅在 `SessionStart` 執行一次（`~35–50 ms`，內建 `250 ms` 掃描熔斷與系統/使用者目錄黑名單），注入 `≤1.5 KB` 專案/Git/目錄快照，並支援選用的 **Beta** Swarm Worker CLI 工作區 `GEMINI.md` 自動注入（`--swarm-rules on`） |
 | **工具路由與衛生規則** | [`rules/AGENTS.md`](rules/AGENTS.md) | 約 `6.3 KB` 精簡路由規則，內聯參數簽名（支援自訂 `rules/AGENTS.local.md`，需帶 `trigger: always_on` frontmatter，更新與重新安裝自動保留） |
 | **背景更新檢查器** | [`dist/updater.mjs`](dist/updater.mjs) | 4 小時分離式背景檢查（**預設僅 `notify` 提醒**，按需顯式開啟 `auto` 並先執行暫存 MCP 冒煙驗證再原子替換） |
 | **離線基準測試工具** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | 本機解析 `transcript.jsonl` 並輸出單次指標或前後 A/B 比較 |
@@ -318,6 +318,31 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 </details>
 
+## Swarm Worker CLI 自動加速（Beta）
+
+> **Beta 功能（`v0.4.0+`）**：目前透過 `--swarm-rules on` 手動開啟體驗（後續版本計畫轉正為預設開啟），歡迎在 Issues 中回報多儲存庫與跨平台實測回饋。
+
+Antigravity 啟動 `/swarm` Worker 時會剝離所有**外掛元件**（外掛規則 `plugins/*/rules/`、MCP 服務、Hook 與外掛 Skill），但仍會正常載入**工作區 `GEMINI.md`** 至每個 Worker 的 `<user_rules>`。若未向工作區注入 CLI 路由，Swarm Worker 即使在已安裝 `agy-fast` 的機器上也會退回串行 `rg`/`grep`/`edit_file`。
+
+`agy-fast` 透過 **直調 `--cli` 模式** + **`SessionStart` 自動注入工作區 `GEMINI.md`** 打通 Swarm 加速閉環：
+
+- **`SessionStart` 自動注入**：開啟 `--swarm-rules on` 後，每次新開主工作階段時，`dist/session-start.mjs` 自動向工作區根目錄的 `GEMINI.md` 寫入一段精簡（~926 B）的 `<!-- agy-fast:swarm-cli:start -->` 標記區塊。隨後該工作區下啟動的每個 Swarm Worker 都會自動繼承 `agy-fast-mcp --cli`（安裝 `--bin-shim` 時）或自動回退為 `node "<plugin>/dist/mcp-server.mjs" --cli`。
+- **Git 零污染防護**：
+  - 在尚未有 `GEMINI.md` 的 Git 儲存庫中，會先向 `<gitCommonDir>/info/exclude` 寫入受管區塊 `/GEMINI.md` 再建立檔案——`git status` 維持乾淨，`git add -A` 絕不會誤提交；
+  - 若工作區 `GEMINI.md` **已被 Git 追蹤**，自動略過絕不弄髒工作樹；
+  - 自動略過 `$HOME`、檔案系統根目錄、外掛安裝目錄、`~/.gemini`、軟連結、二進位/UTF-16 檔案，以及會超過 Antigravity 24,000 B 規則上限的檔案。
+- **隨時關閉並自動清理**：執行 `config --swarm-rules off`、`config --reset` 或 `uninstall` 時，會自動從全部已登記工作區剝離標記區塊（僅當檔案由 `agy-fast` 建立且無使用者補充內容時才刪除 `GEMINI.md`，有使用者內容時完整保留）並清理 `.git/info/exclude` 受管項目。
+
+```bash
+# 開啟 Swarm Worker CLI 自動注入（Beta），並在 PATH 暴露短指令 agy-fast-mcp
+node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs install --bin-shim --swarm-rules on
+
+# 隨時關閉並自動清理已注入的工作區 GEMINI.md 區塊
+node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules off
+```
+
+> **提示**：對於使用 `workspace: "branch"`（獨立 `git clone`）的 Worker，`.git/info/exclude` 忽略的未追蹤檔案不會被 clone 過去，這類 Worker 仍由 `rules/AGENTS.md` 中的 Coordinator brief 引導（或 `agy-fast swarm-brief`）自動兜底。
+
 ## 日常維護與更新
 
 ### 常用維護指令
@@ -330,7 +355,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | **互動式更新 / 略過指定版本** *（`[y]es/[n]o/[s]kip`，傳 `none` 清除）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --prompt` *（或 `update --skip-version <ver\|none>`）* |
 | **開啟 / 設定自動更新** *（`auto` \| `notify` [預設] \| `off`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update auto` *（或 `--auto-update notify --interval 24`）* |
 | **切換載入模式 / 編輯格式 / 精簡規則** *（`--tool-loading eager\|lazy`、`--edits-format auto\|array\|string`、`--rules-profile default\|compact`，自動更新保留）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --rules-profile compact` *（或 `--tool-loading lazy` / `--edits-format array`）* |
-| **自動向工作區 `GEMINI.md` 注入 Swarm CLI 規則** *（預設關閉，主工作階段 `SessionStart` 注入；Git 儲存庫經 `.git/info/exclude` 零污染，略過已追蹤 `GEMINI.md`，關閉/解除安裝自動清理）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules on` *（建議搭配 `install --bin-shim` 將 `agy-fast-mcp` 加入 `PATH`）* |
+| **自動向工作區 `GEMINI.md` 注入 Swarm CLI 規則（Beta）** *（目前需手動開啟，主工作階段 `SessionStart` 注入；Git 儲存庫經 `.git/info/exclude` 零污染，略過已追蹤 `GEMINI.md`，關閉/解除安裝自動清理）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules on` *（建議搭配 `install --bin-shim` 將 `agy-fast-mcp` 加入 `PATH`）* |
 | **CLI 直調模式** *（供 Swarm Worker 及無 MCP 環境透過 `run_command` 呼叫）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **獨立 MCP Stdio 服務** *（供標準 MCP 用戶端掛載；透傳 `--tools`、`--schema-compat=minimal`、`--cli`）* | `npx -y agy-fast mcp` *（或 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
 | **產生 MCP 設定 / 通用規則** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `npx -y agy-fast mcp-config --rules` *（或 `node .../scripts/install.mjs mcp-config`）* |
