@@ -1960,8 +1960,72 @@ ${listMsg}
   }
   return { ok: true, version: manifest.version };
 }
+async function assertManagedCopiedPluginDir(pluginDir) {
+  const resolved = path3.resolve(pluginDir);
+  let dirStat;
+  try {
+    dirStat = await fs2.lstat(resolved);
+  } catch (err) {
+    const code = err?.code;
+    throw new Error(
+      `Refusing to update unmanaged directory '${resolved}': ${code === "ENOENT" ? "directory does not exist" : String(err)}`
+    );
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Refusing to update '${resolved}': target is not a regular plugin directory.`);
+  }
+  const manifestPath = path3.join(resolved, "plugin.json");
+  let manifestStat;
+  try {
+    manifestStat = await fs2.lstat(manifestPath);
+  } catch {
+    throw new Error(`Refusing to update unmanaged directory '${resolved}': missing plugin.json.`);
+  }
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+    throw new Error(`Refusing to update '${resolved}': plugin.json is not a regular file.`);
+  }
+  const manifest = await readJsonFile(manifestPath);
+  if (manifest?.name !== "agy-fast") {
+    throw new Error(
+      `Refusing to update unmanaged directory '${resolved}': plugin.json does not belong to agy-fast.`
+    );
+  }
+}
+async function assertNoSymlinkUnderRoot(rootDir, targetPath) {
+  const resolvedRoot = path3.resolve(rootDir);
+  const resolvedTarget = path3.resolve(targetPath);
+  try {
+    const rootStat = await fs2.lstat(resolvedRoot);
+    if (rootStat.isSymbolicLink()) {
+      throw new Error(`Refusing to write through symbolic link: ${resolvedRoot}`);
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  const rel = path3.relative(resolvedRoot, resolvedTarget);
+  if (!rel || rel === ".." || rel.startsWith(`..${path3.sep}`) || path3.isAbsolute(rel)) {
+    throw new Error(`Refusing to write outside target directory '${resolvedRoot}': ${resolvedTarget}`);
+  }
+  let cur = resolvedRoot;
+  for (const seg of rel.split(path3.sep)) {
+    if (!seg || seg === ".") continue;
+    cur = path3.join(cur, seg);
+    try {
+      const st = await fs2.lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing to write through symbolic link: ${cur}`);
+      }
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+  }
+}
 async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
-  await fs2.mkdir(dstRoot, { recursive: true });
   const runtimeWithoutManifest = UPDATER_RUNTIME_FILES.filter((rel) => rel !== "plugin.json");
   const toCopy = [...runtimeWithoutManifest];
   for (const opt of UPDATER_OPTIONAL_FILES) {
@@ -1970,6 +2034,10 @@ async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
     }
   }
   toCopy.push("plugin.json");
+  for (const rel of toCopy) {
+    await assertNoSymlinkUnderRoot(dstRoot, path3.join(dstRoot, rel));
+  }
+  await fs2.mkdir(dstRoot, { recursive: true });
   let seq = 0;
   for (const rel of toCopy) {
     const src = path3.join(srcRoot, rel);
@@ -1987,6 +2055,7 @@ async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
       await fs2.rename(tmp, dst);
     } catch {
       try {
+        await assertNoSymlinkUnderRoot(dstRoot, dst);
         await fs2.copyFile(tmp, dst);
       } finally {
         await fs2.rm(tmp, { force: true }).catch(() => {
@@ -2191,6 +2260,9 @@ async function runPluginUpdate(opts) {
         message: remote.version ? `Update available: v${currentVersion} -> v${remote.version}${reason ? ` (${reason})` : ""}.` : `Update available on branch '${remote.ref}'${reason ? ` (${reason})` : ""}.`
       };
     }
+    if (installKind === "copied") {
+      await assertManagedCopiedPluginDir(pluginDir);
+    }
     stagingDir = path3.join(
       paths.cacheDir,
       `staging-${process.pid}-${Date.now()}`
@@ -2391,9 +2463,11 @@ async function runPluginUpdate(opts) {
         }
         await writeTextAtomically(stagedRulesPath, renderCompactPluginRules());
       }
-      await syncRuntimeFilesAtomically(stagingDir, pluginDir);
       const backupPath = path3.join(pluginDir, "scripts", ".rules-default.md");
+      await assertNoSymlinkUnderRoot(pluginDir, backupPath);
+      await syncRuntimeFilesAtomically(stagingDir, pluginDir);
       if (settings.rulesProfile === "compact" && defaultRulesBackup !== null) {
+        await assertNoSymlinkUnderRoot(pluginDir, backupPath);
         await writeTextAtomically(backupPath, defaultRulesBackup);
       } else if (settings.rulesProfile === "default") {
         await fs2.rm(backupPath, { force: true }).catch(() => {
