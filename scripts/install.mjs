@@ -3047,6 +3047,21 @@ async function resolveEffectiveToolLoading(explicitOverride = "") {
   return parseToolLoadingValue(cfg.toolLoading) || "eager";
 }
 
+// agy 1.5.25+ drops ACP tools that mcp_config.json marks eager: they land in
+// neither the eager list nor the lazy list. Only a real copy can differ from
+// the Desktop/IDE install (a symlink shares that file). An explicit
+// --tool-loading, AGY_FAST_TOOL_LOADING, or a saved toolLoading still wins.
+function isolatedAcpToolLoading(isolated, requested, installOpts = {}, savedToolLoading = "") {
+  if (!isolated?.label?.startsWith("T3 Code ACP")) return requested;
+  const copiedProfile =
+    process.platform === "win32" || process.env.AGY_FAST_FORCE_ISOLATED_COPY === "1";
+  if (!copiedProfile || installOpts.useLink) return requested;
+  if (installOpts.toolLoading) return requested;
+  if (parseToolLoadingValue(process.env.AGY_FAST_TOOL_LOADING || "")) return requested;
+  if (parseToolLoadingValue(savedToolLoading)) return requested;
+  return "lazy";
+}
+
 async function resolveEffectiveNodePath(explicitOverride = "", env = process.env) {
   const explicit = parseNodePathValue(explicitOverride, env);
   if (explicit) return explicit;
@@ -3735,7 +3750,11 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   await assertRemovableTarget(isolated.pluginDir, isoStat);
   const { preserved: preservedIsoLocalRules, skipped: skippedIsoLocalRules } =
     await snapshotLocalRuleFiles(isolated.pluginDir);
-  const shouldCopyIsolated = process.platform === "win32" && !opts.useLink;
+  // Windows copies isolated profiles because agy.exe skips junctions. Tests set
+  // AGY_FAST_FORCE_ISOLATED_COPY=1 to exercise that copy path on other platforms.
+  const shouldCopyIsolated =
+    !opts.useLink &&
+    (process.platform === "win32" || process.env.AGY_FAST_FORCE_ISOLATED_COPY === "1");
   // On Windows, copy isolated profiles as real directories because Go's os.ReadDir()
   // in agy.exe skips NTFS junctions inside config/plugins/ (DirEntry.IsDir() === false).
   // Seed primary rules/*.local.md missing from the isolated profile without overwriting
@@ -3751,10 +3770,19 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   let migratedToPrimary = { restored: [], keptExisting: [] };
   let seededFromPrimary = { restored: [], keptExisting: [] };
   const configureIsolatedCopy = async () => {
-    if (opts.effectiveToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
+    const savedToolLoading = parseToolLoadingValue(
+      (await readJsonSafe(path.join(getUpdaterCacheDir(), "config.json")))?.toolLoading,
+    );
+    const isolatedToolLoading = isolatedAcpToolLoading(
+      isolated,
+      opts.effectiveToolLoading || "eager",
+      opts,
+      savedToolLoading,
+    );
+    if (isolatedToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
       await applyToolLoadingToCopiedPluginDir(
         isolated.pluginDir,
-        opts.effectiveToolLoading || "eager",
+        isolatedToolLoading,
         opts.effectiveToolProfile || "full",
         opts.effectiveNodeCommand || null,
       );

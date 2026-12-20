@@ -881,6 +881,62 @@ describe("installer", () => {
     }
   });
 
+  it("defaults a copied T3 Code ACP profile to lazy while Desktop stays eager", async () => {
+    const acpHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-acp-lazy-"));
+    try {
+      const t3ProfileRoot = path.join(
+        acpHome,
+        ".t3",
+        "userdata",
+        "providers",
+        "antigravity",
+        "acp0lazy12345678",
+      );
+      await fs.mkdir(path.join(t3ProfileRoot, "config"), { recursive: true });
+      await fs.mkdir(path.join(t3ProfileRoot, "antigravity-acp"), { recursive: true });
+      const env = makeIsolatedEnv(acpHome, { AGY_FAST_FORCE_ISOLATED_COPY: "1" });
+      delete env.AGY_FAST_TOOL_LOADING;
+      const primaryDir = path.join(acpHome, ".gemini", "config", "plugins", "agy-fast");
+      const t3PluginDir = path.join(t3ProfileRoot, "config", "plugins", "agy-fast");
+
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
+        env,
+        encoding: "utf8",
+      });
+      const acpCfg = JSON.parse(await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"));
+      const desktopCfg = JSON.parse(
+        await fs.readFile(path.join(primaryDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(acpCfg.mcpServers.fast.tools, undefined);
+      assert.equal(desktopCfg.mcpServers.fast.tools.batch_search.eager, true);
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--tool-loading", "eager"],
+        { env, encoding: "utf8" },
+      );
+      const forced = JSON.parse(await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"));
+      assert.equal(forced.mcpServers.fast.tools.batch_search.eager, true);
+
+      // A later plain install must keep the saved toolLoading: "eager".
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
+        env,
+        encoding: "utf8",
+      });
+      const kept = JSON.parse(await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"));
+      assert.equal(kept.mcpServers.fast.tools.batch_search.eager, true);
+      const saved = JSON.parse(
+        await fs.readFile(
+          path.join(acpHome, ".gemini", "cache", "agy-fast", "config.json"),
+          "utf8",
+        ),
+      );
+      assert.equal(saved.toolLoading, "eager");
+    } finally {
+      await fs.rm(acpHome, { recursive: true, force: true });
+    }
+  });
+
   it("does not destroy primary install or fail uninstall when $HOME is a symlink/junction aliased by GEMINI_HOME", async () => {
     const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-home-alias-"));
     const realHome = path.join(sandbox, "real-home");
