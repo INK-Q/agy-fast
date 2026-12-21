@@ -856,13 +856,25 @@ describe("installer", () => {
           extraPrimaryRule,
         );
 
-        // 7. Windows isolated copy install --profile readonly propagates mcp_config.json tools to isolated profile
+        // 7. Windows isolated copy install --profile readonly propagates --tools while keeping T3 Code ACP lazy by default
         execFileSync(
           process.execPath,
           [INSTALL_SCRIPT, "install", "--no-enable", "--profile", "readonly"],
           { env, encoding: "utf8" },
         );
         assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+        const primaryRoMcp = JSON.parse(
+          await fs.readFile(path.join(primaryDir, "mcp_config.json"), "utf8"),
+        );
+        assert.deepEqual(primaryRoMcp.mcpServers.fast.args.slice(-2), [
+          "--tools",
+          "batch_search,quick_outline,read_slices",
+        ]);
+        assert.deepEqual(Object.keys(primaryRoMcp.mcpServers.fast.tools).sort(), [
+          "batch_search",
+          "quick_outline",
+          "read_slices",
+        ]);
         const isoRoMcp = JSON.parse(
           await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
         );
@@ -870,11 +882,7 @@ describe("installer", () => {
           "--tools",
           "batch_search,quick_outline,read_slices",
         ]);
-        assert.deepEqual(Object.keys(isoRoMcp.mcpServers.fast.tools).sort(), [
-          "batch_search",
-          "quick_outline",
-          "read_slices",
-        ]);
+        assert.equal(isoRoMcp.mcpServers.fast.tools, undefined);
       }
     } finally {
       await fs.rm(winHome, { recursive: true, force: true });
