@@ -910,6 +910,74 @@ describe("installer", () => {
       assert.equal(acpCfg.mcpServers.fast.tools, undefined);
       assert.equal(desktopCfg.mcpServers.fast.tools.batch_search.eager, true);
 
+      // Expected isolated MCP config matches the lazy ACP copy while Desktop stays eager.
+      const installerMod = await import(pathToFileURL(INSTALL_SCRIPT).href);
+      const prevForceCopy = process.env.AGY_FAST_FORCE_ISOLATED_COPY;
+      const prevToolLoadingEnv = process.env.AGY_FAST_TOOL_LOADING;
+      try {
+        process.env.AGY_FAST_FORCE_ISOLATED_COPY = "1";
+        delete process.env.AGY_FAST_TOOL_LOADING;
+        const isoMode = installerMod.isolatedAcpToolLoading(
+          { label: "T3 Code ACP (acp0lazy12345678)" },
+          "eager",
+          {},
+          "",
+        );
+        assert.equal(isoMode, "lazy");
+        const expectedIsoMcp = installerMod.formatMcpConfigForMode(
+          desktopCfg,
+          isoMode,
+          "full",
+          desktopCfg.mcpServers.fast.command,
+        );
+        assert.equal(
+          expectedIsoMcp,
+          await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+        );
+      } finally {
+        if (prevForceCopy === undefined) delete process.env.AGY_FAST_FORCE_ISOLATED_COPY;
+        else process.env.AGY_FAST_FORCE_ISOLATED_COPY = prevForceCopy;
+        if (prevToolLoadingEnv === undefined) delete process.env.AGY_FAST_TOOL_LOADING;
+        else process.env.AGY_FAST_TOOL_LOADING = prevToolLoadingEnv;
+      }
+
+      // config --profile / --node-path / --reset must keep copied T3 Code ACP lazy.
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--profile", "readonly"], {
+        env,
+        encoding: "utf8",
+      });
+      const acpAfterProfile = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      const desktopAfterProfile = JSON.parse(
+        await fs.readFile(path.join(primaryDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(acpAfterProfile.mcpServers.fast.tools, undefined);
+      assert.ok(acpAfterProfile.mcpServers.fast.args.includes("--tools"));
+      assert.equal(desktopAfterProfile.mcpServers.fast.tools.batch_search.eager, true);
+
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--node-path", "auto"], {
+        env,
+        encoding: "utf8",
+      });
+      const acpAfterNodePath = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(acpAfterNodePath.mcpServers.fast.tools, undefined);
+
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--reset"], {
+        env,
+        encoding: "utf8",
+      });
+      const acpAfterReset = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      const desktopAfterReset = JSON.parse(
+        await fs.readFile(path.join(primaryDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(acpAfterReset.mcpServers.fast.tools, undefined);
+      assert.equal(desktopAfterReset.mcpServers.fast.tools.batch_search.eager, true);
+
       execFileSync(
         process.execPath,
         [INSTALL_SCRIPT, "install", "--no-enable", "--tool-loading", "eager"],
@@ -918,13 +986,21 @@ describe("installer", () => {
       const forced = JSON.parse(await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"));
       assert.equal(forced.mcpServers.fast.tools.batch_search.eager, true);
 
-      // A later plain install must keep the saved toolLoading: "eager".
+      // A later plain install or config --profile must keep the saved toolLoading: "eager".
       execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
         env,
         encoding: "utf8",
       });
       const kept = JSON.parse(await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"));
       assert.equal(kept.mcpServers.fast.tools.batch_search.eager, true);
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--profile", "readonly"], {
+        env,
+        encoding: "utf8",
+      });
+      const keptAfterConfig = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(keptAfterConfig.mcpServers.fast.tools.batch_search.eager, true);
       const saved = JSON.parse(
         await fs.readFile(
           path.join(acpHome, ".gemini", "cache", "agy-fast", "config.json"),

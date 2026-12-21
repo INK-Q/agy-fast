@@ -3157,19 +3157,11 @@ async function copiedPluginSkipReason(pluginDir) {
   return null;
 }
 
-async function applyToolLoadingToCopiedPluginDir(
-  pluginDir,
-  mode,
-  profile = "full",
-  nodeCommand = null,
-) {
-  const reason = await copiedPluginSkipReason(pluginDir);
-  if (reason) return { applied: false, reason };
-  const mcpPath = path.join(pluginDir, "mcp_config.json");
-  const cfg = await readJsonSafe(mcpPath);
-  if (!cfg?.mcpServers?.fast || typeof cfg.mcpServers.fast !== "object") {
-    return { applied: false, reason: "invalid-mcp-config" };
+function formatMcpConfigForMode(rawCfg, mode, profile = "full", nodeCommand = null) {
+  if (!rawCfg?.mcpServers?.fast || typeof rawCfg.mcpServers.fast !== "object") {
+    return null;
   }
+  const cfg = structuredClone(rawCfg);
   const effectiveProfile = parseToolProfileValue(profile) || "full";
   const enabledTools = TOOL_PROFILES[effectiveProfile] || EXPECTED_MCP_TOOLS;
 
@@ -3205,8 +3197,31 @@ async function applyToolLoadingToCopiedPluginDir(
     }
     cfg.mcpServers.fast.tools = toolsMap;
   }
+  return `${JSON.stringify(cfg, null, 2)}\n`;
+}
+
+async function applyToolLoadingToCopiedPluginDir(
+  pluginDir,
+  mode,
+  profile = "full",
+  nodeCommand = null,
+) {
+  const reason = await copiedPluginSkipReason(pluginDir);
+  if (reason) return { applied: false, reason };
+  const mcpPath = path.join(pluginDir, "mcp_config.json");
+  const effectiveProfile = parseToolProfileValue(profile) || "full";
+  const enabledTools = TOOL_PROFILES[effectiveProfile] || EXPECTED_MCP_TOOLS;
+  const formatted = formatMcpConfigForMode(
+    await readJsonSafe(mcpPath),
+    mode,
+    effectiveProfile,
+    nodeCommand,
+  );
+  if (!formatted) {
+    return { applied: false, reason: "invalid-mcp-config" };
+  }
   const tmpPath = `${mcpPath}.tmp.${process.pid}.${Date.now()}`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
+  await fs.writeFile(tmpPath, formatted, "utf8");
   try {
     await fs.rename(tmpPath, mcpPath);
   } catch {
@@ -6004,11 +6019,18 @@ async function runConfig(opts) {
     if (applyRes.applied) {
       const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
       if (isGlobalTarget && !opts.skipAcp) {
+        const savedToolLoading = parseToolLoadingValue(cfg?.toolLoading || "");
         const isolatedTargets = await discoverIsolatedPluginDirs(resolvedDst);
         for (const iso of isolatedTargets) {
+          const isoToolLoading = isolatedAcpToolLoading(
+            iso,
+            targetToolLoading,
+            opts,
+            savedToolLoading,
+          );
           await applyToolLoadingToCopiedPluginDir(
             iso.pluginDir,
-            targetToolLoading,
+            isoToolLoading,
             targetToolProfile,
             resolvedNode.command,
           );
@@ -6466,6 +6488,9 @@ async function runUpdate(opts) {
       const effectiveNodeCommand =
         resolvedUpdateNodeCommand ||
         resolveNodeCommandForPlugin({ modeOrPath: effectiveNodePathForUpdate }).command;
+      const savedToolLoading = parseToolLoadingValue(
+        (await readJsonSafe(path.join(getUpdaterCacheDir(), "config.json")))?.toolLoading,
+      );
       for (const isolated of isolatedTargets) {
         const info = await inspectIsolatedPluginDir(isolated);
         const resolvedLinkTarget =
@@ -6478,7 +6503,7 @@ async function runUpdate(opts) {
           resolvedLinkTarget !== null &&
           toComparePath(resolvedLinkTarget) === linkTargetCompare;
         let alreadySyncedCopy =
-          process.platform === "win32" &&
+          (process.platform === "win32" || process.env.AGY_FAST_FORCE_ISOLATED_COPY === "1") &&
           parsed.status === "up-to-date" &&
           !opts.force &&
           !opts.toolLoading &&
@@ -6500,8 +6525,25 @@ async function runUpdate(opts) {
                 fs.readFile(path.join(linkTarget, "rules", "AGENTS.md")),
                 fs.readFile(path.join(isolated.pluginDir, "rules", "AGENTS.md")),
               ]);
+            const isoToolLoading = isolatedAcpToolLoading(
+              isolated,
+              effectiveToolLoading,
+              opts,
+              savedToolLoading,
+            );
+            let expectedMcpBuf = primaryMcpBuf;
+            if (isoToolLoading !== effectiveToolLoading) {
+              const formatted = formatMcpConfigForMode(
+                JSON.parse(primaryMcpBuf.toString("utf8")),
+                isoToolLoading,
+                effectiveToolProfile,
+                effectiveNodeCommand,
+              );
+              expectedMcpBuf = formatted ? Buffer.from(formatted, "utf8") : null;
+            }
             alreadySyncedCopy =
-              primaryMcpBuf.equals(isoMcpBuf) &&
+              expectedMcpBuf !== null &&
+              expectedMcpBuf.equals(isoMcpBuf) &&
               primaryHooksBuf.equals(isoHooksBuf) &&
               primaryRulesBuf.equals(isoRulesBuf);
           } catch {
@@ -7118,10 +7160,12 @@ export {
   detectInstalledRulesProfile,
   extractPinnedHookNodePath,
   extractSessionStartNodeArgs,
+  formatMcpConfigForMode,
   getDefaultBinShimDirs,
   inspectBinShim,
   isInsideNodeModules,
   isPowerShellExecutionPolicyPermissive,
+  isolatedAcpToolLoading,
   parseRulesProfileValue,
   parseShimWrapper,
   probeWindowsPowerShellExecutionPolicy,
