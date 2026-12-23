@@ -389,8 +389,11 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 ## 常见问题
 
 ### 安装 `agy-fast` 会影响 Antigravity 的原生界面、Diff 窗口、文件修改列表或检查点吗？
-- **原生界面、Git Diff 与文件修改列表**：`agy-fast` 不修改客户端程序，落盘改动会被 Antigravity 基于 Git / 文件系统的**文件修改列表**和 **Git Diff 对比视图**正常感知。
-- **原生 `edit_file` 单步 Diff 与工具级检查点（重要权衡）**：由于 `apply_edits` 在外部标准 MCP Node 进程中直接通过 `fs.writeFile` + 原子 `fs.rename` 写盘，**不会**与内置 `edit_file` 同等粒度地挂接每一步的 inline diff 卡片、逐 hunk 接受/拒绝界面或工具步级检查点。若你更看重原生逐处审阅或只需要纯只读加速，可通过 `--tools batch_search,quick_outline,read_slices`（或加上 `run_checks`）排除 `apply_edits`，让全部写操作留在原生 `edit_file`。
+- **IDE Git Source Control 侧边栏与 Git Diff 视图**：`agy-fast` 不修改客户端程序，落盘改动会被基于文件系统与 Git 的 **IDE Git Source Control 侧边栏**和 **Git Diff 对比视图**完整感知。
+- **Desktop 2.0 会话级「改动文件审查（Review Changes）」抽屉、单步 Diff 与检查点（重要权衡，Worktree 场景尤需留意）**：由于 `apply_edits` 在外部标准 MCP Node 进程中直接通过 `fs.writeFile` + 原子 `fs.rename` 写盘，**不会**挂接内置 `edit_file` / `write_file` 的每步 inline diff 卡片、逐 hunk 接受/拒绝界面、工具步级检查点，也不会被 **Desktop 2.0 会话级 Review Changes 抽屉**记录（该抽屉仅追踪通过内置 `write_file` / `edit_file` 产生的改动）。当同一会话混用内置写工具与 `apply_edits` 时，Review Changes 抽屉会出现**非空但残缺**的列表——只显示原生工具改过的文件而静默漏掉 `apply_edits` 改动的文件，在重度依赖会话审查的 **Worktree** 模式下尤其容易遗漏。
+- **排查与关闭方式**：
+  - **排查完整改动**：以工作区（或对应 Worktree 目录）内的 `git status` / `git diff` 或 **IDE Git Source Control 侧边栏**为准，避免仅依赖 Desktop 2.0 会话级 Review Changes 抽屉。
+  - **让全部写操作留在原生 `edit_file` / `write_file`**：可通过 `config --profile readonly` 切换纯只读预设（`batch_search,quick_outline,read_slices`），或通过 `AGY_FAST_TOOLS=batch_search,quick_outline,read_slices,run_checks` / `mcp_config.json`（及 `mcp-config --tools ...`）仅排除 `apply_edits` 同时保留 `run_checks`；也可以在 `<插件目录>/rules/AGENTS.local.md`（自动更新时永久保留）写入个人覆写规则，要求编辑一律使用原生 `edit_file`/`write_file`。
 
 ### 已知权衡与安全边界：哪些场景适合装、哪些建议定制？
 `agy-fast` 面向**中大型多文件编码会话**设计，安装前建议了解以下明确权衡：

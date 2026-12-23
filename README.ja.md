@@ -387,8 +387,11 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 ## FAQ
 
 ### `agy-fast` は Antigravity のネイティブ UI、diff ビューア、変更ファイル一覧、チェックポイントに影響しますか？
-- **ネイティブ UI、Git diff ビューア、変更ファイル一覧：** `agy-fast` は Antigravity のバイナリや UI にパッチを当てることは決してありません。編集はディスクへクリーンに書き込まれるため、Antigravity の Git／ファイルシステムベースの **変更ファイル一覧** と **Git diff ビューア** には、すべての変更が通常どおり反映されます。
-- **ステップごとの `edit_file` インライン diff とツールレベルのチェックポイント（トレードオフ）：** `apply_edits` は標準の外部 MCP Node プロセス内で書き込むため（`fs.writeFile` ＋ アトミックな `fs.rename`）、組み込み `edit_file` のステップごとのインライン diff カード、ハンク単位の承認／却下 UI、ツールステップのチェックポイントには、同じ粒度では接続しません。ネイティブのハンク単位レビューや読み取り専用 MCP を好む場合は、`--tools batch_search,quick_outline,read_slices`（または `batch_search,quick_outline,read_slices,run_checks`）を渡し、すべての編集をネイティブ `edit_file` に残してください。
+- **IDE の Git Source Control サイドバーと Git diff ビューア：** `agy-fast` は Antigravity のバイナリや UI にパッチを当てることは決してありません。編集はディスクへクリーンに書き込まれるため、ファイルシステムと Git に基づく **IDE の Git Source Control サイドバー** と **Git diff ビューア** には、すべての変更が漏れなく反映されます。
+- **Desktop 2.0 セッション単位の「Review Changes」ドロワー、ステップごとのインライン diff、チェックポイント（重要なトレードオフ・特に Worktree 環境で注意）：** `apply_edits` は標準の外部 MCP Node プロセス内で書き込むため（`fs.writeFile` ＋ アトミックな `fs.rename`）、組み込みの `edit_file`／`write_file` によるステップごとのインライン diff カード、ハンク単位の承認／却下 UI、ツールステップのチェックポイント、および **Desktop 2.0 セッション単位の Review Changes ドロワー**（組み込み `write_file`／`edit_file` 経由の変更のみを追跡）には連携しません。同一セッション内でネイティブ編集ツールと `apply_edits` が混在すると、Review Changes ドロワーが **空ではないが不完全な一覧**（ネイティブ編集ファイルだけが表示され、`apply_edits` で変更したファイルが黙って抜ける状態）になるため、**Worktree** ワークフローでは特に注意が必要です。
+- **確認方法と無効化オプション：**
+  - **すべての変更を確認する：** Desktop 2.0 のセッション Review Changes ドロワーだけに頼らず、対象ワークツリーでの `git status`／`git diff` または **IDE の Git Source Control サイドバー** で確認してください。
+  - **すべての編集をネイティブ `edit_file`／`write_file` に留める：** 読み取り専用プリセットは `config --profile readonly`（`batch_search,quick_outline,read_slices`）へ切り替え、`run_checks` を残しつつ `apply_edits` だけ除外したい場合は `AGY_FAST_TOOLS=batch_search,quick_outline,read_slices,run_checks` または `mcp_config.json`（および `mcp-config --tools ...`）で `--tools` を指定してください。アップデート後も保持される `<plugin-dir>/rules/AGENTS.local.md` に個人用オーバーライドを書き、編集はネイティブツールのみを使うよう指示することもできます。
 
 ### 既知のトレードオフとセキュリティ境界 — `agy-fast` を使うべき（またはカスタマイズすべき）なのはどんな人？
 `agy-fast` は**複数ファイルのコーディングセッション**のために設計され、明示的なエンジニアリング上のトレードオフを意図的に取っています：
