@@ -65,6 +65,7 @@ const CONFIG_PREFERENCE_KEYS = [
   "editsFormat",
   "toolLoading",
   "toolProfile",
+  "tools",
   "rulesProfile",
   "nodePath",
   "spill",
@@ -917,6 +918,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const savedEditsFormat = parseEditsFormat(cfg.editsFormat) || null;
   const savedToolLoading = parseToolLoadingValue(cfg.toolLoading) || null;
   const savedToolProfile = parseToolProfileValue(cfg.toolProfile) || null;
+  const savedTools = parseConfiguredToolsValue(cfg.tools);
   const savedRulesProfile = parseRulesProfileValue(cfg.rulesProfile) || null;
   const savedNodePath = parseNodePathValue(cfg.nodePath, env) || null;
   const savedSpill = parseSpillConfigValue(cfg.spill);
@@ -947,11 +949,19 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     editsFormat: savedEditsFormat,
     toolLoading: savedToolLoading,
     toolProfile: savedToolProfile,
+    ...(savedTools ? { tools: [...savedTools] } : {}),
     rulesProfile: savedRulesProfile,
     ...(savedNodePath ? { nodePath: savedNodePath } : {}),
     spill: savedSpill,
     swarmRules: savedSwarmRules,
   };
+
+  const effectiveTools = !envToolProfile && savedTools ? [...savedTools] : null;
+  const effectiveToolProfile = envToolProfile
+    ? envToolProfile
+    : effectiveTools
+      ? inferToolProfileFromList(effectiveTools)
+      : savedToolProfile || "full";
 
   const effective = {
     autoUpdate: envAutoUpdate || savedAutoUpdate || "notify",
@@ -960,7 +970,8 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     repoUrl: envRepoUrl || savedRepoUrl || DEFAULT_REPO_URL,
     editsFormat: envEditsFormat || savedEditsFormat || "auto",
     toolLoading: envToolLoading || savedToolLoading || "eager",
-    toolProfile: envToolProfile || savedToolProfile || "full",
+    toolProfile: effectiveToolProfile,
+    ...(effectiveTools ? { tools: effectiveTools } : {}),
     rulesProfile: envRulesProfile || savedRulesProfile || "default",
     ...(envNodePath || savedNodePath ? { nodePath: envNodePath || savedNodePath } : {}),
     spill: envSpill !== null ? envSpill : savedSpill !== null ? savedSpill : true,
@@ -1481,6 +1492,7 @@ function parseArgs(argv) {
     swarmRules,
     mcpHost,
     mcpToolsRaw,
+    mcpTools: null,
     schemaCompat,
     printRules,
     binShim,
@@ -1493,14 +1505,10 @@ function validateCommandOptions(opts) {
     throw new Error(`Unknown command: ${opts.command}. Run with --help for usage.`);
   }
 
-  const isMcpCfgFlag =
-    opts.mcpHost ||
-    opts.schemaCompat ||
-    opts.printRules ||
-    (opts.mcpToolsRaw !== null && opts.command !== "swarm-brief");
+  const isMcpCfgFlag = opts.mcpHost || opts.schemaCompat || opts.printRules;
   if (opts.command !== "mcp-config" && isMcpCfgFlag) {
     throw new Error(
-      "--host, --tools, --schema-compat, and --rules are only supported with the 'mcp-config' command (swarm-brief also accepts --tools).",
+      "--host, --schema-compat, and --rules are only supported with the 'mcp-config' command.",
     );
   }
 
@@ -1563,6 +1571,14 @@ function validateCommandOptions(opts) {
     );
   }
   if (
+    opts.mcpToolsRaw !== null &&
+    !["install", "update", "config", "mcp-config", "swarm-brief"].includes(opts.command)
+  ) {
+    throw new Error(
+      "--tools is only supported with 'install', 'update', 'config', 'mcp-config', or 'swarm-brief'.",
+    );
+  }
+  if (
     opts.rulesProfile &&
     !["install", "update", "config", "mcp-config"].includes(opts.command)
   ) {
@@ -1584,16 +1600,20 @@ function validateCommandOptions(opts) {
   if (opts.toolProfile && opts.mcpToolsRaw !== null) {
     throw new Error("Cannot combine --profile and --tools; specify one or the other.");
   }
+  if (opts.mcpToolsRaw !== null) {
+    opts.mcpTools = parseMcpConfigTools(opts.mcpToolsRaw);
+  }
   if (
     opts.reset &&
     (configMutationFlags.length > 0 ||
       opts.toolLoading ||
       opts.toolProfile ||
+      opts.mcpTools !== null ||
       opts.rulesProfile ||
       opts.nodePath)
   ) {
     throw new Error(
-      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --rules-profile, --node-path, --spill, --swarm-rules).",
+      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --tools, --rules-profile, --node-path, --spill, --swarm-rules).",
     );
   }
   if (opts.nodePath && opts.nodePath !== "auto" && opts.nodePath !== "node") {
@@ -1666,7 +1686,8 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
                                 Configure apply_edits.edits schema preference (default auto)
   --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager; use lazy on Antigravity ACP 1.5.25+)
   --profile full|readonly|minimal
-                                Configure enabled MCP tool preset (default full)
+                                Configure enabled MCP tool preset (default full; mutually exclusive with --tools)
+  --tools <list>                Configure explicit comma-separated MCP tool subset (persisted in config.json for install/update/config; also supported by mcp-config/swarm-brief; mutually exclusive with --profile)
   --rules-profile default|compact
                                 Configure always-on rules/AGENTS.md preset (default ~7.6 KB; compact ~2.5 KB)
   --node-path auto|node|<path>  Pin Node.js executable in copied configs (default auto)
@@ -1677,7 +1698,6 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --host <target>               (mcp-config) Target JSON format: mcp-only | json | generic | antigravity
   --schema-compat standard|minimal
                                 (mcp-config) Include --schema-compat=minimal in emitted args
-  --tools <list>                (mcp-config/swarm-brief) Comma-separated tool subset for args, rules, or brief
   --rules                       (mcp-config) Print host-agnostic Markdown routing rules
   -h, --help                    Show this help
 `);
@@ -3084,14 +3104,70 @@ async function resolveWindowsPs1NodeExecutable(explicitNodePath = "", env = proc
   return resolved && resolved !== "node" ? resolved : null;
 }
 
-async function resolveEffectiveToolProfile(explicitOverride = "") {
-  const explicit = parseToolProfileValue(explicitOverride);
-  if (explicit) return explicit;
+function parseConfiguredToolsValue(raw) {
+  let parts;
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return null;
+    parts = [];
+    for (const entry of raw) {
+      if (typeof entry !== "string") return null;
+      const trimmed = entry.trim();
+      if (!trimmed || !EXPECTED_MCP_TOOLS.includes(trimmed)) return null;
+      parts.push(trimmed);
+    }
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    parts = trimmed.split(",").map((s) => s.trim());
+    if (parts.some((p) => !p || !EXPECTED_MCP_TOOLS.includes(p))) return null;
+  } else {
+    return null;
+  }
+  const unique = [...new Set(parts)];
+  return unique.length > 0 ? unique : null;
+}
+
+async function resolveEffectiveToolSelection(explicitProfile = "", explicitTools = null) {
+  const parsedExplicitTools = parseConfiguredToolsValue(explicitTools);
+  if (parsedExplicitTools) {
+    return {
+      profile: inferToolProfileFromList(parsedExplicitTools),
+      tools: parsedExplicitTools,
+      enabledTools: [...parsedExplicitTools],
+    };
+  }
+  const explicit = parseToolProfileValue(explicitProfile);
+  if (explicit) {
+    return {
+      profile: explicit,
+      tools: null,
+      enabledTools: [...(TOOL_PROFILES[explicit] || EXPECTED_MCP_TOOLS)],
+    };
+  }
   const fromEnv = parseToolProfileValue(process.env.AGY_FAST_PROFILE || "");
-  if (fromEnv) return fromEnv;
+  if (fromEnv) {
+    return {
+      profile: fromEnv,
+      tools: null,
+      enabledTools: [...(TOOL_PROFILES[fromEnv] || EXPECTED_MCP_TOOLS)],
+    };
+  }
   const cfgPath = path.join(getUpdaterCacheDir(), "config.json");
   const cfg = (await readJsonSafe(cfgPath)) || {};
-  return parseToolProfileValue(cfg.toolProfile) || "full";
+  const savedTools = parseConfiguredToolsValue(cfg.tools);
+  if (savedTools) {
+    return {
+      profile: inferToolProfileFromList(savedTools),
+      tools: savedTools,
+      enabledTools: [...savedTools],
+    };
+  }
+  const savedProfile = parseToolProfileValue(cfg.toolProfile) || "full";
+  return {
+    profile: savedProfile,
+    tools: null,
+    enabledTools: [...(TOOL_PROFILES[savedProfile] || EXPECTED_MCP_TOOLS)],
+  };
 }
 
 function extractConfiguredMcpTools(installedMcpCfg) {
@@ -3159,13 +3235,21 @@ async function copiedPluginSkipReason(pluginDir) {
   return null;
 }
 
-function formatMcpConfigForMode(rawCfg, mode, profile = "full", nodeCommand = null) {
+function formatMcpConfigForMode(
+  rawCfg,
+  mode,
+  profile = "full",
+  nodeCommand = null,
+  customTools = null,
+) {
   if (!rawCfg?.mcpServers?.fast || typeof rawCfg.mcpServers.fast !== "object") {
     return null;
   }
   const cfg = structuredClone(rawCfg);
+  const parsedCustomTools = parseConfiguredToolsValue(customTools);
   const effectiveProfile = parseToolProfileValue(profile) || "full";
-  const enabledTools = TOOL_PROFILES[effectiveProfile] || EXPECTED_MCP_TOOLS;
+  const enabledTools =
+    parsedCustomTools || TOOL_PROFILES[effectiveProfile] || EXPECTED_MCP_TOOLS;
 
   if (typeof nodeCommand === "string" && nodeCommand.trim()) {
     cfg.mcpServers.fast.command = nodeCommand.trim();
@@ -3184,7 +3268,7 @@ function formatMcpConfigForMode(rawCfg, mode, profile = "full", nodeCommand = nu
       }
       cleanedArgs.push(arg);
     }
-    if (effectiveProfile !== "full") {
+    if (!sameToolSet(enabledTools, EXPECTED_MCP_TOOLS)) {
       cleanedArgs.push("--tools", enabledTools.join(","));
     }
     cfg.mcpServers.fast.args = cleanedArgs;
@@ -3207,17 +3291,21 @@ async function applyToolLoadingToCopiedPluginDir(
   mode,
   profile = "full",
   nodeCommand = null,
+  customTools = null,
 ) {
   const reason = await copiedPluginSkipReason(pluginDir);
   if (reason) return { applied: false, reason };
   const mcpPath = path.join(pluginDir, "mcp_config.json");
+  const parsedCustomTools = parseConfiguredToolsValue(customTools);
   const effectiveProfile = parseToolProfileValue(profile) || "full";
-  const enabledTools = TOOL_PROFILES[effectiveProfile] || EXPECTED_MCP_TOOLS;
+  const enabledTools =
+    parsedCustomTools || TOOL_PROFILES[effectiveProfile] || EXPECTED_MCP_TOOLS;
   const formatted = formatMcpConfigForMode(
     await readJsonSafe(mcpPath),
     mode,
     effectiveProfile,
     nodeCommand,
+    parsedCustomTools,
   );
   if (!formatted) {
     return { applied: false, reason: "invalid-mcp-config" };
@@ -3796,12 +3884,18 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
       opts,
       savedToolLoading,
     );
-    if (isolatedToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
+    if (
+      isolatedToolLoading ||
+      opts.effectiveToolProfile ||
+      opts.effectiveTools ||
+      opts.effectiveNodeCommand
+    ) {
       await applyToolLoadingToCopiedPluginDir(
         isolated.pluginDir,
         isolatedToolLoading,
         opts.effectiveToolProfile || "full",
         opts.effectiveNodeCommand || null,
+        opts.effectiveTools || null,
       );
     }
     if (opts.effectiveNodeCommand) {
@@ -4958,6 +5052,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const effectiveEditsFormat = effective.editsFormat;
   const effectiveToolLoading = effective.toolLoading;
   const effectiveToolProfile = effective.toolProfile;
+  const effectiveTools = Array.isArray(effective.tools) ? effective.tools : null;
   const effectiveRulesProfile = effective.rulesProfile;
   let installedRulesContent = null;
   try {
@@ -4972,7 +5067,8 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     installedRulesContent !== null ? estimateRuleTokens(installedRulesContent) : 0;
   const rulesProfileMismatch =
     installedRulesContent !== null && installedRulesProfile !== effectiveRulesProfile;
-  const effectiveProfileTools = TOOL_PROFILES[effectiveToolProfile] || EXPECTED_MCP_TOOLS;
+  const effectiveProfileTools =
+    effectiveTools || TOOL_PROFILES[effectiveToolProfile] || EXPECTED_MCP_TOOLS;
   const installedToolsMap =
     installedMcpCfg?.mcpServers?.fast?.tools &&
     typeof installedMcpCfg.mcpServers.fast.tools === "object"
@@ -5078,6 +5174,8 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   report.toolProfile = {
     effective: effectiveToolProfile,
     saved: saved.toolProfile,
+    ...(saved.tools ? { savedTools: [...saved.tools] } : {}),
+    ...(effectiveTools ? { effectiveTools: [...effectiveTools] } : {}),
     installed: installedProfile,
     expectedTools: [...effectiveProfileTools],
     configuredTools: [...mcpConfigTools],
@@ -5235,11 +5333,15 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
             : `FAILED (${mcpMismatchDetails.join("; ")})`
       }`,
     );
-    const profileSuffix = profileMismatch
-      ? `; profile=${effectiveToolProfile}, mcp_config.json=${installedProfile}`
-      : effectiveToolProfile !== "full" || envOverrides.toolProfile
-        ? `; profile=${effectiveToolProfile}`
-        : "";
+    const profileSuffix = effectiveTools
+      ? profileMismatch
+        ? `; tools=${effectiveTools.join(",")}, mcp_config.json=${installedProfile}`
+        : `; tools=${effectiveTools.join(",")}`
+      : profileMismatch
+        ? `; profile=${effectiveToolProfile}, mcp_config.json=${installedProfile}`
+        : effectiveToolProfile !== "full" || envOverrides.toolProfile
+          ? `; profile=${effectiveToolProfile}`
+          : "";
     const toolLoadingEnvVars = [
       envOverrides.toolLoading,
       envOverrides.toolProfile,
@@ -5295,6 +5397,17 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
         } else {
           console.log(
             `      Hint: AGY_FAST_PROFILE=${effectiveToolProfile} overrides mcp_config.json (${installedDesc}); unset it or run 'node "${installerScriptPath}" config --profile ${effectiveToolProfile}${targetFlag}' to persist & sync.`,
+          );
+        }
+      } else if (effectiveTools) {
+        const toolsArg = effectiveTools.join(",");
+        if (installKind === "symlink" || installKind === "git-clone") {
+          console.log(
+            `      Hint: tools='${toolsArg}' differs from mcp_config.json (${installedDesc}; skipped automatic rewrite for ${installKind} install; edit mcp_config.json manually or reinstall as a copied install).`,
+          );
+        } else {
+          console.log(
+            `      Hint: run 'node "${installerScriptPath}" config --tools ${toolsArg}${targetFlag}' to sync mcp_config.json (currently ${installedDesc}).`,
           );
         }
       } else if (installKind === "symlink" || installKind === "git-clone") {
@@ -5704,7 +5817,12 @@ async function runInstall(opts) {
 
   await assertSourceFilesPresent(resolvedSrc);
   const effectiveToolLoading = await resolveEffectiveToolLoading(opts.toolLoading);
-  const effectiveToolProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+  const effectiveToolSelection = await resolveEffectiveToolSelection(
+    opts.toolProfile,
+    opts.mcpTools,
+  );
+  const effectiveToolProfile = effectiveToolSelection.profile;
+  const effectiveTools = effectiveToolSelection.tools;
   const effectiveRulesProfile = await resolveEffectiveRulesProfile(opts.rulesProfile);
   const effectiveNodePath = await resolveEffectiveNodePath(opts.nodePath);
   const prevMcpCfg = !sameDirectory && !opts.useLink
@@ -5722,6 +5840,7 @@ async function runInstall(opts) {
     ...opts,
     effectiveToolLoading,
     effectiveToolProfile,
+    effectiveTools,
     effectiveRulesProfile,
     effectiveNodeCommand: resolvedNode.command,
   };
@@ -5792,6 +5911,7 @@ async function runInstall(opts) {
       effectiveToolLoading,
       effectiveToolProfile,
       resolvedNode.command,
+      effectiveTools,
     );
     await applyNodeCommandToCopiedHooks(resolvedDst, resolvedNode.command);
     await applyRulesProfileToCopiedPluginDir(resolvedDst, effectiveRulesProfile, {
@@ -5805,13 +5925,17 @@ async function runInstall(opts) {
           `Note: ${resolvedDst} was locked by a running process; updated files atomically in-place. Reload your host window to load the new MCP server.`,
         );
       }
-      const activeProfileTools = TOOL_PROFILES[effectiveToolProfile] || EXPECTED_MCP_TOOLS;
+      const activeProfileTools = effectiveToolSelection.enabledTools;
       if (effectiveToolLoading === "lazy") {
         console.log(
           `Applied MCP tool loading mode: lazy (all ${activeProfileTools.length} tools via call_mcp_tool).`,
         );
       }
-      if (effectiveToolProfile !== "full") {
+      if (effectiveTools) {
+        console.log(
+          `Applied MCP tool subset: ${activeProfileTools.join(", ")}.`,
+        );
+      } else if (effectiveToolProfile !== "full") {
         console.log(
           `Applied MCP tool profile: ${effectiveToolProfile} (${activeProfileTools.join(", ")}).`,
         );
@@ -5867,6 +5991,7 @@ async function runInstall(opts) {
     opts.editsFormat ||
     opts.toolLoading ||
     opts.toolProfile ||
+    opts.mcpTools !== null ||
     opts.rulesProfile ||
     opts.nodePath ||
     opts.spill !== null ||
@@ -5881,7 +6006,14 @@ async function runInstall(opts) {
     if (opts.clearRepoUrl) deleteKeys.push("repoUrl");
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
-    if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.toolProfile) {
+      patch.toolProfile = opts.toolProfile;
+      deleteKeys.push("tools");
+    }
+    if (opts.mcpTools !== null) {
+      patch.tools = [...opts.mcpTools];
+      deleteKeys.push("toolProfile");
+    }
     if (opts.rulesProfile) patch.rulesProfile = opts.rulesProfile;
     if (opts.nodePath === "auto") deleteKeys.push("nodePath");
     else if (opts.nodePath) patch.nodePath = opts.nodePath;
@@ -5941,6 +6073,7 @@ async function runConfig(opts) {
     (safeCheck.safeDir ? await readSafeCacheConfigJson(safeCheck.safeDir) : null) || {};
   const prevRepoUrl = parseRepoUrlValue(prevCfg.repoUrl);
   const prevToolProfile = parseToolProfileValue(prevCfg.toolProfile);
+  const prevTools = parseConfiguredToolsValue(prevCfg.tools);
   const clearedCustomRepo =
     Boolean(prevRepoUrl) &&
     prevRepoUrl !== DEFAULT_REPO_URL &&
@@ -5961,7 +6094,14 @@ async function runConfig(opts) {
     if (opts.clearRepoUrl) deleteKeys.push("repoUrl");
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
-    if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.toolProfile) {
+      patch.toolProfile = opts.toolProfile;
+      deleteKeys.push("tools");
+    }
+    if (opts.mcpTools !== null) {
+      patch.tools = [...opts.mcpTools];
+      deleteKeys.push("toolProfile");
+    }
     if (opts.rulesProfile) patch.rulesProfile = opts.rulesProfile;
     if (opts.nodePath === "auto") deleteKeys.push("nodePath");
     else if (opts.nodePath) patch.nodePath = opts.nodePath;
@@ -5982,11 +6122,22 @@ async function runConfig(opts) {
 
   let appliedToolLoadingNote = "";
   const shouldSyncMcpConfig = Boolean(
-    opts.toolLoading || opts.toolProfile || opts.nodePath || opts.reset,
+    opts.toolLoading || opts.toolProfile || opts.mcpTools !== null || opts.nodePath || opts.reset,
   );
   if (shouldSyncMcpConfig) {
     const targetToolLoading = opts.toolLoading || effective.toolLoading;
-    const targetToolProfile = opts.toolProfile || effective.toolProfile;
+    const targetTools =
+      opts.mcpTools !== null
+        ? [...opts.mcpTools]
+        : opts.toolProfile
+          ? null
+          : Array.isArray(effective.tools)
+            ? [...effective.tools]
+            : null;
+    const targetToolProfile =
+      opts.mcpTools !== null
+        ? inferToolProfileFromList(opts.mcpTools)
+        : opts.toolProfile || effective.toolProfile;
     const targetNodePath = opts.nodePath || effective.nodePath || "auto";
     const existingMcpCfg = await readJsonSafe(path.join(resolvedDst, "mcp_config.json"));
     const existingCommand =
@@ -6002,21 +6153,28 @@ async function runConfig(opts) {
       targetToolLoading,
       targetToolProfile,
       resolvedNode.command,
+      targetTools,
     );
     if (applyRes.applied) {
       await applyNodeCommandToCopiedHooks(resolvedDst, resolvedNode.command);
     }
-    const hasToolPrefChange = Boolean(opts.toolLoading || opts.toolProfile || opts.reset);
+    const hasToolPrefChange = Boolean(
+      opts.toolLoading || opts.toolProfile || opts.mcpTools !== null || opts.reset,
+    );
     const prefDesc = hasToolPrefChange
       ? opts.reset
-        ? prevToolProfile || targetToolProfile !== "full"
+        ? prevToolProfile || prevTools || targetToolProfile !== "full"
           ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
           : `toolLoading to '${targetToolLoading}'`
-        : opts.toolLoading && opts.toolProfile
-          ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
-          : opts.toolProfile
-            ? `toolProfile='${targetToolProfile}'`
-            : `toolLoading='${targetToolLoading}'`
+        : opts.toolLoading && opts.mcpTools !== null
+          ? `toolLoading='${targetToolLoading}', tools='${targetTools.join(",")}'`
+          : opts.mcpTools !== null
+            ? `tools='${targetTools.join(",")}'`
+            : opts.toolLoading && opts.toolProfile
+              ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
+              : opts.toolProfile
+                ? `toolProfile='${targetToolProfile}'`
+                : `toolLoading='${targetToolLoading}'`
       : `nodePath='${targetNodePath}'`;
     if (applyRes.applied) {
       const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
@@ -6035,15 +6193,17 @@ async function runConfig(opts) {
             isoToolLoading,
             targetToolProfile,
             resolvedNode.command,
+            targetTools,
           );
           await applyNodeCommandToCopiedHooks(iso.pluginDir, resolvedNode.command);
         }
       }
       if (hasToolPrefChange) {
-        const profilePart =
-          opts.toolProfile ||
-          targetToolProfile !== "full" ||
-          (opts.reset && prevToolProfile && prevToolProfile !== "full")
+        const profilePart = targetTools
+          ? ` (tools='${targetTools.join(",")}')`
+          : opts.toolProfile ||
+              targetToolProfile !== "full" ||
+              (opts.reset && (prevTools || (prevToolProfile && prevToolProfile !== "full")))
             ? ` (profile='${targetToolProfile}')`
             : "";
         appliedToolLoadingNote = `Applied '${targetToolLoading}' mode${profilePart} to ${path.join(resolvedDst, "mcp_config.json")} (start a new session to take effect).`;
@@ -6141,6 +6301,9 @@ async function runConfig(opts) {
     console.log(`  - editsFormat       : ${effective.editsFormat}${envNote("editsFormat")}`);
     console.log(`  - toolLoading       : ${effective.toolLoading}${envNote("toolLoading")}`);
     console.log(`  - toolProfile       : ${effective.toolProfile}${envNote("toolProfile")}`);
+    if (Array.isArray(effective.tools)) {
+      console.log(`  - tools             : ${effective.tools.join(",")}`);
+    }
     console.log(`  - rulesProfile      : ${effective.rulesProfile}${envNote("rulesProfile")}`);
     console.log(`  - nodePath          : ${effective.nodePath || "auto"}${envNote("nodePath")}`);
     console.log(
@@ -6232,6 +6395,7 @@ async function runUpdate(opts) {
       opts.editsFormat ||
       opts.toolLoading ||
       opts.toolProfile ||
+      opts.mcpTools !== null ||
       opts.rulesProfile ||
       opts.nodePath ||
       opts.spill !== null ||
@@ -6243,7 +6407,14 @@ async function runUpdate(opts) {
     if (opts.intervalHours !== null) patch.checkIntervalHours = opts.intervalHours;
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
-    if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.toolProfile) {
+      patch.toolProfile = opts.toolProfile;
+      deleteKeys.push("tools");
+    }
+    if (opts.mcpTools !== null) {
+      patch.tools = [...opts.mcpTools];
+      deleteKeys.push("toolProfile");
+    }
     if (opts.rulesProfile) patch.rulesProfile = opts.rulesProfile;
     if (opts.nodePath === "auto") deleteKeys.push("nodePath");
     else if (opts.nodePath) patch.nodePath = opts.nodePath;
@@ -6398,19 +6569,24 @@ async function runUpdate(opts) {
     if (
       opts.toolLoading ||
       opts.toolProfile ||
+      opts.mcpTools !== null ||
       opts.rulesProfile ||
       opts.nodePath ||
       opts.force ||
       needsAutoNodeHeal
     ) {
       const effectiveMode = await resolveEffectiveToolLoading(opts.toolLoading);
-      const effectiveProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+      const effectiveSelection = await resolveEffectiveToolSelection(
+        opts.toolProfile,
+        opts.mcpTools,
+      );
       const effectiveRules = await resolveEffectiveRulesProfile(opts.rulesProfile);
       await applyToolLoadingToCopiedPluginDir(
         resolvedDst,
         effectiveMode,
-        effectiveProfile,
+        effectiveSelection.profile,
         resolvedUpdateNodeCommand,
+        effectiveSelection.tools,
       );
       await applyNodeCommandToCopiedHooks(resolvedDst, resolvedUpdateNodeCommand);
       await applyRulesProfileToCopiedPluginDir(resolvedDst, effectiveRules);
@@ -6485,7 +6661,12 @@ async function runUpdate(opts) {
       }
       const linkTargetCompare = toComparePath(linkTarget);
       const effectiveToolLoading = await resolveEffectiveToolLoading(opts.toolLoading);
-      const effectiveToolProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+      const effectiveToolSelection = await resolveEffectiveToolSelection(
+        opts.toolProfile,
+        opts.mcpTools,
+      );
+      const effectiveToolProfile = effectiveToolSelection.profile;
+      const effectiveTools = effectiveToolSelection.tools;
       const effectiveRulesProfile = await resolveEffectiveRulesProfile(opts.rulesProfile);
       const effectiveNodeCommand =
         resolvedUpdateNodeCommand ||
@@ -6510,6 +6691,7 @@ async function runUpdate(opts) {
           !opts.force &&
           !opts.toolLoading &&
           !opts.toolProfile &&
+          opts.mcpTools === null &&
           !opts.rulesProfile &&
           !opts.nodePath &&
           (info.status === "ok" || info.status === "disabled") &&
@@ -6540,6 +6722,7 @@ async function runUpdate(opts) {
                 isoToolLoading,
                 effectiveToolProfile,
                 effectiveNodeCommand,
+                effectiveTools,
               );
               expectedMcpBuf = formatted ? Buffer.from(formatted, "utf8") : null;
             }
@@ -6558,6 +6741,7 @@ async function runUpdate(opts) {
             useLink: false,
             effectiveToolLoading,
             effectiveToolProfile,
+            effectiveTools,
             effectiveRulesProfile,
             effectiveNodeCommand,
           });
@@ -7027,7 +7211,7 @@ async function runSwarmBrief(opts) {
     ? opts.toolProfile === "full"
       ? null
       : [...TOOL_PROFILES[opts.toolProfile]]
-    : parseMcpConfigTools(opts.mcpToolsRaw);
+    : opts.mcpTools ?? parseMcpConfigTools(opts.mcpToolsRaw);
   const entry = await resolveMcpEntryPosix(opts);
   if (!entry.exists && !opts.quiet) {
     console.error(
@@ -7046,7 +7230,7 @@ async function runMcpConfig(opts) {
     ? opts.toolProfile === "full"
       ? null
       : [...TOOL_PROFILES[opts.toolProfile]]
-    : parseMcpConfigTools(opts.mcpToolsRaw);
+    : opts.mcpTools ?? parseMcpConfigTools(opts.mcpToolsRaw);
   if (opts.printRules && opts.mcpHost && !opts.quiet) {
     console.error(`Warning: --host '${opts.mcpHost}' is ignored when --rules is set.`);
   }

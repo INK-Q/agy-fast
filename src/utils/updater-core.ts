@@ -71,9 +71,11 @@ export const EAGER_MCP_TOOLS = [
   "run_checks",
 ] as const;
 
+export type McpToolName = (typeof EAGER_MCP_TOOLS)[number];
+
 export const TOOL_PROFILES: Record<
   ToolProfile,
-  readonly (typeof EAGER_MCP_TOOLS)[number][]
+  readonly McpToolName[]
 > = {
   full: ["batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"],
   readonly: ["batch_search", "quick_outline", "read_slices"],
@@ -88,6 +90,7 @@ export interface UpdaterConfig {
   editsFormat?: "auto" | "array" | "string";
   toolLoading?: ToolLoadingMode;
   toolProfile?: ToolProfile;
+  tools?: readonly string[] | string;
   rulesProfile?: RulesProfile;
   nodePath?: string;
 }
@@ -100,6 +103,7 @@ export interface ResolvedUpdaterSettings {
   repoUrl: string;
   toolLoading: ToolLoadingMode;
   toolProfile: ToolProfile;
+  tools: McpToolName[] | null;
   rulesProfile: RulesProfile;
   nodePath: string;
 }
@@ -824,11 +828,43 @@ export function parseToolProfile(raw: unknown): ToolProfile | null {
   return null;
 }
 
+const VALID_MCP_TOOL_SET = new Set<string>(EAGER_MCP_TOOLS);
+
+export function parseConfiguredTools(raw: unknown): McpToolName[] | null {
+  let parts: string[];
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return null;
+    parts = [];
+    for (const entry of raw) {
+      if (typeof entry !== "string") return null;
+      const trimmed = entry.trim();
+      if (!trimmed || !VALID_MCP_TOOL_SET.has(trimmed)) return null;
+      parts.push(trimmed);
+    }
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    parts = trimmed.split(",").map((s) => s.trim());
+    if (parts.some((p) => !p || !VALID_MCP_TOOL_SET.has(p))) return null;
+  } else {
+    return null;
+  }
+  const unique = [...new Set(parts)] as McpToolName[];
+  return unique.length > 0 ? unique : null;
+}
+
+function isFullToolSet(tools: readonly string[]): boolean {
+  if (tools.length !== EAGER_MCP_TOOLS.length) return false;
+  const seen = new Set(tools);
+  return EAGER_MCP_TOOLS.every((t) => seen.has(t));
+}
+
 export async function applyToolLoadingToMcpConfig(
   pluginDir: string,
   mode: ToolLoadingMode,
   profile: ToolProfile = "full",
   nodeCommand?: string,
+  customTools?: readonly string[] | null,
 ): Promise<boolean> {
   const mcpPath = path.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonFile<Record<string, unknown>>(mcpPath);
@@ -842,7 +878,8 @@ export async function applyToolLoadingToMcpConfig(
     return false;
   }
   const fastObj = fast as Record<string, unknown>;
-  const enabledTools = TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
+  const parsedCustomTools = parseConfiguredTools(customTools);
+  const enabledTools = parsedCustomTools ?? TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
 
   if (typeof nodeCommand === "string" && nodeCommand.trim()) {
     fastObj.command = nodeCommand.trim();
@@ -861,7 +898,7 @@ export async function applyToolLoadingToMcpConfig(
       }
       cleanedArgs.push(arg);
     }
-    if (profile !== "full") {
+    if (!isFullToolSet(enabledTools)) {
       cleanedArgs.push("--tools", enabledTools.join(","));
     }
     fastObj.args = cleanedArgs;
@@ -941,7 +978,9 @@ export async function resolveUpdaterSettings(
   const toolLoading: ToolLoadingMode = envToolLoading ?? cfgToolLoading ?? "eager";
 
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
+  const cfgTools = parseConfiguredTools(cfg.tools);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
+  const tools: McpToolName[] | null = envToolProfile ? null : cfgTools;
   const toolProfile: ToolProfile = envToolProfile ?? cfgToolProfile ?? "full";
 
   const envRulesProfile = parseRulesProfile(env.AGY_FAST_RULES_PROFILE);
@@ -963,6 +1002,7 @@ export async function resolveUpdaterSettings(
     repoUrl,
     toolLoading,
     toolProfile,
+    tools,
     rulesProfile,
     nodePath,
   };
@@ -2123,6 +2163,7 @@ export async function runPluginUpdate(
         settings.toolLoading,
         settings.toolProfile,
         resolvedNode.command,
+        settings.tools,
       );
       await applyNodeCommandToHooksConfig(stagingDir, resolvedNode.command);
       let defaultRulesBackup: string | null = null;

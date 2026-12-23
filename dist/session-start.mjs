@@ -3695,6 +3695,13 @@ function parseRulesProfile(raw) {
 var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
+var EAGER_MCP_TOOLS = [
+  "batch_search",
+  "apply_edits",
+  "read_slices",
+  "quick_outline",
+  "run_checks"
+];
 function getHomeDir(env = process.env, platform = process.platform) {
   if (platform === "win32") {
     const userProfile = env.USERPROFILE?.trim();
@@ -3862,6 +3869,29 @@ function parseToolProfile(raw) {
   if (v === "full" || v === "readonly" || v === "minimal") return v;
   return null;
 }
+var VALID_MCP_TOOL_SET = new Set(EAGER_MCP_TOOLS);
+function parseConfiguredTools(raw) {
+  let parts;
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return null;
+    parts = [];
+    for (const entry of raw) {
+      if (typeof entry !== "string") return null;
+      const trimmed = entry.trim();
+      if (!trimmed || !VALID_MCP_TOOL_SET.has(trimmed)) return null;
+      parts.push(trimmed);
+    }
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    parts = trimmed.split(",").map((s) => s.trim());
+    if (parts.some((p) => !p || !VALID_MCP_TOOL_SET.has(p))) return null;
+  } else {
+    return null;
+  }
+  const unique = [...new Set(parts)];
+  return unique.length > 0 ? unique : null;
+}
 async function resolveUpdaterSettings(env = process.env) {
   const cfg = await readUpdaterConfig(env);
   const envMode = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
@@ -3877,7 +3907,9 @@ async function resolveUpdaterSettings(env = process.env) {
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
   const toolLoading = envToolLoading ?? cfgToolLoading ?? "eager";
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
+  const cfgTools = parseConfiguredTools(cfg.tools);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
+  const tools = envToolProfile ? null : cfgTools;
   const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
   const envRulesProfile = parseRulesProfile(env.AGY_FAST_RULES_PROFILE);
   const cfgRulesProfile = parseRulesProfile(cfg.rulesProfile);
@@ -3895,6 +3927,7 @@ async function resolveUpdaterSettings(env = process.env) {
     repoUrl,
     toolLoading,
     toolProfile,
+    tools,
     rulesProfile,
     nodePath
   };

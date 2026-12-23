@@ -1481,7 +1481,35 @@ function parseToolProfile(raw) {
   if (v === "full" || v === "readonly" || v === "minimal") return v;
   return null;
 }
-async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full", nodeCommand) {
+var VALID_MCP_TOOL_SET = new Set(EAGER_MCP_TOOLS);
+function parseConfiguredTools(raw) {
+  let parts;
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return null;
+    parts = [];
+    for (const entry of raw) {
+      if (typeof entry !== "string") return null;
+      const trimmed = entry.trim();
+      if (!trimmed || !VALID_MCP_TOOL_SET.has(trimmed)) return null;
+      parts.push(trimmed);
+    }
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    parts = trimmed.split(",").map((s) => s.trim());
+    if (parts.some((p) => !p || !VALID_MCP_TOOL_SET.has(p))) return null;
+  } else {
+    return null;
+  }
+  const unique = [...new Set(parts)];
+  return unique.length > 0 ? unique : null;
+}
+function isFullToolSet(tools) {
+  if (tools.length !== EAGER_MCP_TOOLS.length) return false;
+  const seen = new Set(tools);
+  return EAGER_MCP_TOOLS.every((t) => seen.has(t));
+}
+async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full", nodeCommand, customTools) {
   const mcpPath = path3.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonFile(mcpPath);
   if (!cfg) return false;
@@ -1494,7 +1522,8 @@ async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full", no
     return false;
   }
   const fastObj = fast;
-  const enabledTools = TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
+  const parsedCustomTools = parseConfiguredTools(customTools);
+  const enabledTools = parsedCustomTools ?? TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
   if (typeof nodeCommand === "string" && nodeCommand.trim()) {
     fastObj.command = nodeCommand.trim();
   }
@@ -1511,7 +1540,7 @@ async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full", no
       }
       cleanedArgs.push(arg);
     }
-    if (profile !== "full") {
+    if (!isFullToolSet(enabledTools)) {
       cleanedArgs.push("--tools", enabledTools.join(","));
     }
     fastObj.args = cleanedArgs;
@@ -1572,7 +1601,9 @@ async function resolveUpdaterSettings(env = process.env) {
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
   const toolLoading = envToolLoading ?? cfgToolLoading ?? "eager";
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
+  const cfgTools = parseConfiguredTools(cfg.tools);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
+  const tools = envToolProfile ? null : cfgTools;
   const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
   const envRulesProfile = parseRulesProfile(env.AGY_FAST_RULES_PROFILE);
   const cfgRulesProfile = parseRulesProfile(cfg.rulesProfile);
@@ -1590,6 +1621,7 @@ async function resolveUpdaterSettings(env = process.env) {
     repoUrl,
     toolLoading,
     toolProfile,
+    tools,
     rulesProfile,
     nodePath
   };
@@ -2448,7 +2480,8 @@ async function runPluginUpdate(opts) {
         stagingDir,
         settings.toolLoading,
         settings.toolProfile,
-        resolvedNode.command
+        resolvedNode.command,
+        settings.tools
       );
       await applyNodeCommandToHooksConfig(stagingDir, resolvedNode.command);
       let defaultRulesBackup = null;
