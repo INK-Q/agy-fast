@@ -2779,6 +2779,18 @@ describe("MCP Stdio Server end-to-end", () => {
       rule6Line,
       /quick_outline\(mode: "skeleton"\).*parallel `read_file` \(whole if known `<=800` lines; `<=200` pinpoint \/ `400–800` contiguous\)/,
     );
+
+    // 5. Single-file multi-hunk edits without inline verify route to built-in edit_file(Edits), while >=2 files and inline verify stay on apply_edits (#250)
+    const editRow = agentsMd
+      .split(/\r?\n/)
+      .find((line) => line.includes("| `apply_edits`"));
+    assert.ok(editRow, "Expected routing row for apply_edits");
+    assert.match(editRow, /`>=2` files, OR any edit \+ inline `verify`/);
+    assert.match(editRow, /single-file edits incl\. multi-hunk w\/o `verify` -> built-in `edit_file\(Edits\)`/);
+    assert.doesNotMatch(editRow, /`>=2` hunks in one file/);
+    const rule5Line = agentsMd.split(/\r?\n/).find((line) => line.startsWith("5. "));
+    assert.ok(rule5Line, "Expected Rule 5 safe batched edits line");
+    assert.match(rule5Line, /edit_file\(Edits\).*without inline `verify`.*`>=2`-file edits/);
   });
 
   it("supports quick_outline mode='skeleton' over MCP stdio and keeps standard + minimal schemas <= 1280B", async () => {

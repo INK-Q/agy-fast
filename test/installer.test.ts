@@ -4039,6 +4039,9 @@ describe("installer", () => {
     );
     assert.ok(compactText.includes(COMPACT_RULES_MARKER));
     assert.match(compactText, /quick_outline\(mode: "skeleton"\)/);
+    assert.match(compactText, /Pack `>=2` files or edit \+ `<=45s` `verify`/);
+    assert.match(compactText, /1-file edits\/multi-hunk w\/o `verify` -> `edit_file\(Edits\)`/);
+    assert.doesNotMatch(compactText, /`>=2` hunks/);
     assert.match(compactText, /Omit `startLine`\/`endLine` on unique targets/);
     assert.match(compactText, />150k/);
     assert.match(compactText, /agy-fast-mcp --cli/);
