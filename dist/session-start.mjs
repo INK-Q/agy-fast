@@ -2810,12 +2810,12 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
   const header = `[agy-fast startup snapshot] Workspace: ${workspaceDir}`;
   const sections = [
     header,
-    gitSummary,
     projectSummary,
     envSummary,
     workspacesSummary,
     rulesSummary,
-    treeSummary
+    treeSummary,
+    gitSummary
   ].filter((s) => Boolean(s));
   if (sections.length <= 1) return null;
   const full = sections.join("\n");
@@ -2887,7 +2887,15 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     treePart = fitSectionToBytes(treeSummary, budgetLeft, suffix);
     budgetLeft -= Buffer.byteLength(treePart, "utf8");
   }
-  let assembled = [header, gitPart, projectPart, envPart, workspacesPart, rulesPart, treePart].filter(Boolean).join("\n");
+  let assembled = [
+    header,
+    projectPart,
+    envPart,
+    workspacesPart,
+    rulesPart,
+    treePart,
+    gitPart
+  ].filter(Boolean).join("\n");
   if (assembled.length > maxChars) {
     assembled = fitSectionToChars(assembled, maxChars, suffix);
   }
