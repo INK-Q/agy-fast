@@ -6165,7 +6165,7 @@ import { promises as fs5 } from "node:fs";
 import path5 from "node:path";
 var OUTLINE_CACHE_MAX_ENTRIES = 256;
 var FILE_INDEX_CACHE_MAX_WORKSPACES = 4;
-var FILE_INDEX_CACHE_TTL_MS = 5e3;
+var FILE_INDEX_CACHE_TTL_MS = 45e3;
 var FILE_INDEX_MAX_FILES = 15e3;
 var FILE_INDEX_MAX_DIRS = 2e3;
 var outlineCache = /* @__PURE__ */ new Map();
@@ -6270,6 +6270,57 @@ function invalidateCachesAfterWrite(writtenAbsPaths, createdAny) {
     }
   }
 }
+var FINGERPRINT_TARGETS = [
+  { relPath: "", isFile: false },
+  { relPath: ".git/index", isFile: true },
+  { relPath: ".gitignore", isFile: true },
+  { relPath: ".ignore", isFile: true },
+  { relPath: ".rgignore", isFile: true }
+];
+async function captureWorkspaceDirFingerprints(rootDir) {
+  return Promise.all(
+    FINGERPRINT_TARGETS.map(async (target) => {
+      const absPath = target.relPath === "" ? rootDir : path5.join(rootDir, target.relPath);
+      try {
+        const st = await fs5.stat(absPath);
+        return target.isFile ? { relPath: target.relPath, mtimeMs: st.mtimeMs, size: st.size, exists: true } : { relPath: target.relPath, mtimeMs: st.mtimeMs, exists: true };
+      } catch {
+        return { relPath: target.relPath, mtimeMs: 0, exists: false };
+      }
+    })
+  );
+}
+async function isCachedFileIndexFresh(entry) {
+  const fps = entry.dirFingerprints;
+  if (!fps || fps.length === 0) {
+    try {
+      const st = await fs5.stat(entry.rootDir);
+      return st.isDirectory();
+    } catch {
+      return false;
+    }
+  }
+  const results = await Promise.all(
+    fps.map(async (fp) => {
+      const targetPath = fp.relPath === "" ? entry.rootDir : path5.join(entry.rootDir, fp.relPath);
+      try {
+        const st = await fs5.stat(targetPath);
+        if (!fp.exists) return false;
+        if (fp.relPath === "" && !st.isDirectory()) return false;
+        if (st.mtimeMs !== fp.mtimeMs) return false;
+        if (fp.size !== void 0 && st.size !== fp.size) return false;
+        return true;
+      } catch (err) {
+        const code = err?.code;
+        if (!fp.exists && (code === "ENOENT" || code === "ENOTDIR")) {
+          return true;
+        }
+        return false;
+      }
+    })
+  );
+  return results.every(Boolean);
+}
 function getCachedWorkspaceFileIndex(rootDir, includeHidden = false, nowMs = Date.now(), ttlMs = FILE_INDEX_CACHE_TTL_MS, respectGitignore = false) {
   const key = fileIndexKey(rootDir, includeHidden, respectGitignore);
   const entry = fileIndexCache.get(key);
@@ -6281,6 +6332,28 @@ function getCachedWorkspaceFileIndex(rootDir, includeHidden = false, nowMs = Dat
   fileIndexCache.delete(key);
   fileIndexCache.set(key, entry);
   return entry;
+}
+async function getFreshWorkspaceFileIndex(rootDir, includeHidden = false, ttlMs = FILE_INDEX_CACHE_TTL_MS, respectGitignore = false) {
+  const entry = getCachedWorkspaceFileIndex(
+    rootDir,
+    includeHidden,
+    Date.now(),
+    ttlMs,
+    respectGitignore
+  );
+  if (!entry) return null;
+  if (await isCachedFileIndexFresh(entry)) {
+    return entry;
+  }
+  const key = fileIndexKey(
+    entry.rootDir,
+    entry.includeHidden,
+    entry.respectGitignore ?? false
+  );
+  if (fileIndexCache.get(key) === entry) {
+    fileIndexCache.delete(key);
+  }
+  return null;
 }
 function storeWorkspaceFileIndex(entry, expectedGeneration) {
   if (entry.truncated || entry.timedOut || entry.dirsTruncated) return;
@@ -6307,10 +6380,9 @@ async function getOrBuildWorkspaceFileIndex(rootDir, options = {}) {
   const includeHidden = options.includeHidden ?? false;
   const respectGitignore = options.respectGitignore ?? false;
   const ttlMs = options.ttlMs ?? FILE_INDEX_CACHE_TTL_MS;
-  const cached = getCachedWorkspaceFileIndex(
+  const cached = await getFreshWorkspaceFileIndex(
     resolvedRoot,
     includeHidden,
-    Date.now(),
     ttlMs,
     respectGitignore
   );
@@ -6348,15 +6420,20 @@ async function getOrBuildWorkspaceFileIndex(rootDir, options = {}) {
         respectGitignore,
         timeoutMs
       });
+      const truncated = walked.truncated;
+      const timedOut = Boolean(walked.timedOut);
+      const dirsTruncated = Boolean(walked.dirsTruncated);
+      const dirFingerprints = !truncated && !timedOut && !dirsTruncated ? await captureWorkspaceDirFingerprints(resolvedRoot) : void 0;
       const index = {
         rootDir: resolvedRoot,
         realRootDir,
         includeHidden,
         respectGitignore,
         files: walked.files,
-        truncated: walked.truncated,
-        timedOut: Boolean(walked.timedOut),
-        dirsTruncated: Boolean(walked.dirsTruncated),
+        truncated,
+        timedOut,
+        dirsTruncated,
+        dirFingerprints,
         createdAtMs: Date.now()
       };
       storeWorkspaceFileIndex(index, startGen);
@@ -19509,7 +19586,14 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   }
   const indexGen = getWorkspaceFileIndexGeneration();
   const unignoreGitignoreDir = rawGlob && !globNegated ? (dirName) => globTargetsDir(rawGlob, dirName) : void 0;
-  const walked = isFileTarget ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false } : await walkFiles(searchRoot, {
+  const canUseWorkspaceIndex = !isFileTarget && searchRoot === baseCwd && !query.fileType && !query.glob && !unignoreGitignoreDir;
+  const cachedIndex = canUseWorkspaceIndex ? await getFreshWorkspaceFileIndex(
+    searchRoot,
+    includeHidden,
+    FILE_INDEX_CACHE_TTL_MS,
+    true
+  ) : null;
+  const walked = isFileTarget ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false } : cachedIndex ? { files: cachedIndex.files, truncated: false, timedOut: false, dirsTruncated: false } : await walkFiles(searchRoot, {
     maxFiles: 8e3,
     includeHidden,
     fileFilter: matchesCandidate,
@@ -19522,8 +19606,11 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
     ignoreBoundaryRoot: baseCwd,
     unignoreGitignoreDir
   });
-  if (!isFileTarget && !query.fileType && !query.glob && !walked.truncated && !walked.timedOut && !walked.dirsTruncated) {
-    const realRootDir = await fs10.realpath(searchRoot).catch(() => searchRoot);
+  if (!cachedIndex && !isFileTarget && !query.fileType && !query.glob && !walked.truncated && !walked.timedOut && !walked.dirsTruncated) {
+    const [realRootDir, dirFingerprints] = await Promise.all([
+      fs10.realpath(searchRoot).catch(() => searchRoot),
+      captureWorkspaceDirFingerprints(searchRoot)
+    ]);
     storeWorkspaceFileIndex(
       {
         rootDir: searchRoot,
@@ -19534,6 +19621,7 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
         truncated: false,
         timedOut: false,
         dirsTruncated: false,
+        dirFingerprints,
         createdAtMs: Date.now()
       },
       indexGen

@@ -385,7 +385,7 @@ export async function suggestSimilarPaths(
     }
   }
 
-  // Tier 2: Bounded workspace file index fallback (cached up to 5s)
+  // Tier 2: Bounded workspace file index fallback (cached up to 45s, mtime-validated)
   const index = await getOrBuildWorkspaceFileIndex(resolvedCwd, {
     includeHidden,
     maxFiles: 4_000,
