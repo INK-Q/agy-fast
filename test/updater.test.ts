@@ -24,6 +24,7 @@ import {
   getHomeDir,
   getUpdaterPaths,
   parseAutoUpdateMode,
+  parseConfiguredTools,
   parseSha256Sums,
   parseUpdateChannel,
   pickLatestSemverTag,
@@ -678,6 +679,60 @@ describe("auto-updater", () => {
       "quick_outline",
       "read_slices",
     ]);
+
+    // 9. Persisted custom tools array in config.json is preserved across copied auto-updates
+    assert.deepEqual(
+      parseConfiguredTools(["batch_search", "quick_outline", "batch_search"]),
+      ["batch_search", "quick_outline"],
+    );
+    assert.deepEqual(
+      parseConfiguredTools("batch_search, quick_outline, read_slices, run_checks"),
+      ["batch_search", "quick_outline", "read_slices", "run_checks"],
+    );
+    assert.equal(parseConfiguredTools([]), null);
+    assert.equal(parseConfiguredTools(["batch_search", "unknown_tool"]), null);
+    assert.equal(parseConfiguredTools("batch_search,"), null);
+
+    const customToolsDir = path.join(rootTmp, "custom-tools-copied-plugin");
+    const customToolsCacheDir = path.join(rootTmp, "custom-tools-copied-cache");
+    const customSubset = ["batch_search", "quick_outline", "read_slices", "run_checks"];
+    await copyRuntimeFixture(customToolsDir, "0.2.0", "release-0.2.0");
+    await fs.mkdir(customToolsCacheDir, { recursive: true });
+    await fs.writeFile(
+      path.join(customToolsCacheDir, "config.json"),
+      JSON.stringify({ tools: customSubset }),
+      "utf8",
+    );
+    const customToolsSettings = await resolveUpdaterSettings({
+      ...process.env,
+      AGY_FAST_CACHE_DIR: customToolsCacheDir,
+    });
+    assert.deepEqual(customToolsSettings.tools, customSubset);
+    const envOverridesCustomTools = await resolveUpdaterSettings({
+      ...process.env,
+      AGY_FAST_CACHE_DIR: customToolsCacheDir,
+      AGY_FAST_PROFILE: "minimal",
+    });
+    assert.equal(envOverridesCustomTools.tools, null);
+    assert.equal(envOverridesCustomTools.toolProfile, "minimal");
+
+    const customToolsUpdRes = await runPluginUpdate({
+      pluginDir: customToolsDir,
+      repoUrl: originRepoUrl,
+      env: { ...process.env, AGY_FAST_CACHE_DIR: customToolsCacheDir },
+    });
+    assert.equal(customToolsUpdRes.status, "updated");
+    const updatedCustomToolsMcpCfg = JSON.parse(
+      await fs.readFile(path.join(customToolsDir, "mcp_config.json"), "utf8"),
+    );
+    assert.deepEqual(updatedCustomToolsMcpCfg.mcpServers.fast.args.slice(-2), [
+      "--tools",
+      customSubset.join(","),
+    ]);
+    assert.deepEqual(
+      Object.keys(updatedCustomToolsMcpCfg.mcpServers.fast.tools).sort(),
+      [...customSubset].sort(),
+    );
   });
 
   it("blocks git option injection in repoUrl, avoids release->main error fallback, and handles verifyStagedPlugin EPIPE/stderr", async () => {
@@ -1253,6 +1308,44 @@ rl.on("line", (line) => {
       );
       assert.match(profileNoopOut, /already up to date/);
       assert.doesNotMatch(profileNoopOut, /Synced T3 Code ACP/);
+
+      // Up-to-date `update --tools ...` on Windows must NOT be skipped by alreadySyncedCopy
+      // and must persist custom tools (clearing toolProfile) and propagate to isolated copies.
+      const customToolsCsv = "batch_search,quick_outline,read_slices,run_checks";
+      const toolsUpdateOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update", "--tools", customToolsCsv],
+        { env, encoding: "utf8" },
+      );
+      assert.match(toolsUpdateOut, /already up to date/);
+      assert.match(toolsUpdateOut, /Synced T3 Code ACP \(sync1234\) \(copied\)/);
+      const primaryToolsMcp = JSON.parse(
+        await fs.readFile(path.join(pluginDir, "mcp_config.json"), "utf8"),
+      );
+      const t3ToolsMcp = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.deepEqual(primaryToolsMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        customToolsCsv,
+      ]);
+      assert.deepEqual(t3ToolsMcp.mcpServers.fast.args.slice(-2), [
+        "--tools",
+        customToolsCsv,
+      ]);
+      assert.equal(t3ToolsMcp.mcpServers.fast.tools, undefined);
+      const persistedAfterToolsUpdate = JSON.parse(
+        await fs.readFile(path.join(cacheDir, "config.json"), "utf8"),
+      );
+      assert.deepEqual(persistedAfterToolsUpdate.tools, customToolsCsv.split(","));
+      assert.equal(persistedAfterToolsUpdate.toolProfile, undefined);
+
+      // Restore profile minimal so the subsequent drift test keeps its original expectations
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update", "--profile", "minimal"],
+        { env, encoding: "utf8" },
+      );
 
       // Drifting isolated mcp_config.json is detected and healed on plain up-to-date `update`
       const driftedMcp = structuredClone(t3MinimalMcp);
