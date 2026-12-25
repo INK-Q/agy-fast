@@ -4099,4 +4099,140 @@ describe("read_slices", () => {
     extractSymbols("adv.c", advC);
     assert.ok(performance.now() - t0 < 200, "multi-line C attribute path stayed linear-time");
   });
+
+  it("extracts Objective-C (.m/.mm), Lua (.lua), and Makefile/mk outlines accurately", () => {
+    const objcDoc = [
+      "@protocol ForwardProto;", // 1 (forward decl skipped)
+      "struct item_box {", // 2
+      "  int id;", // 3
+      "};", // 4
+      "static int helper_fn(int x) {", // 5
+      "  return x + 1;", // 6
+      "}", // 7
+      "@protocol MenuDelegate", // 8
+      "- (void)menuDidClose:(id)sender;", // 9
+      "@end", // 10
+      "@interface StatusView (Extras)", // 11
+      "+ (instancetype)sharedView;", // 12
+      "@end", // 13
+      "@implementation StatusView (Extras)", // 14
+      "{", // 15 (ivar block ignored)
+      "  int _count;", // 16
+      "}", // 17
+      "+ (instancetype)sharedView {", // 18
+      "  return nil;", // 19
+      "}", // 20
+      "- (void)popUpAt:(int)x inView:(id)view {", // 21
+      "  if (x > 0) {", // 22
+      "    helper_fn(x);", // 23
+      "  }", // 24
+      "}", // 25
+      "@end", // 26
+    ].join("\n");
+
+    const objcSyms = extractSymbols("status.m", objcDoc);
+    assert.deepEqual(extractSymbols("status.mm", objcDoc), objcSyms);
+    assert.deepEqual(
+      objcSyms.map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`),
+      [
+        "struct:item_box:2-4:d0",
+        "function:helper_fn:5-7:d0",
+        "protocol:MenuDelegate:8-10:d0",
+        "method:-[menuDidClose:]:9-9:d1",
+        "interface:StatusView(Extras):11-13:d0",
+        "method:+[sharedView]:12-12:d1",
+        "implementation:StatusView(Extras):14-26:d0",
+        "method:+[sharedView]:18-20:d1",
+        "method:-[popUpAt:inView:]:21-25:d1",
+      ],
+    );
+
+    const luaDoc = [
+      "--[[", // 1
+      "function fake_in_comment() end", // 2
+      "]]", // 3
+      "local raw = [=[", // 4
+      "local function fake_in_string() end", // 5
+      "]=]", // 6
+      "local function one_liner(x) return x end", // 7
+      "local M = {}", // 8
+      "function M.run(items)", // 9
+      "  local function inner(v)", // 10
+      "    repeat", // 11
+      "      v = v - 1", // 12
+      "    until v <= 0", // 13
+      "    return v", // 14
+      "  end", // 15
+      "  while #items > 0", // 16
+      "    and items[1] do", // 17
+      "    do", // 18
+      "      inner(1)", // 19
+      "    end", // 20
+      "    break", // 21
+      "  end", // 22
+      "end", // 23
+      "function M:close()", // 24
+      "  return true", // 25
+      "end", // 26
+      "M.helper = function(a)", // 27
+      "  return a", // 28
+      "end", // 29
+    ].join("\n");
+
+    assert.deepEqual(
+      extractSymbols("runner.lua", luaDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "function:one_liner:7-7:d0",
+        "function:M.run:9-23:d0",
+        "function:inner:10-15:d1",
+        "method:M:close:24-26:d0",
+        "function:M.helper:27-29:d0",
+      ],
+    );
+
+    const makeDoc = [
+      "CC := cc", // 1
+      "CFLAGS = -O2 \\", // 2
+      "  -Wall", // 3
+      ".PHONY: all test clean", // 4
+      "test test-%: AUTO_INSTALL = 0", // 5 (target-specific var skipped)
+      "$(info building: arm64)", // 6 (Make function call skipped)
+      "", // 7
+      "define RUN_CHECK", // 8
+      "\t@echo checking", // 9
+      "endef", // 10
+      "", // 11
+      "all: build/app", // 12
+      "", // 13
+      "build/app: src/main.c \\", // 14
+      "  src/util.c", // 15
+      "\t$(CC) $(CFLAGS) -o $@ src/main.c", // 16
+      "# recipe comment", // 17
+      "\tchmod +x $@", // 18
+      "", // 19
+      "clean:", // 20
+      "\trm -rf build", // 21
+    ].join("\n");
+
+    const makeSyms = extractSymbols("Makefile", makeDoc);
+    assert.deepEqual(extractSymbols("rules.mk", makeDoc), makeSyms);
+    assert.deepEqual(
+      makeSyms.map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`),
+      [
+        "macro:RUN_CHECK:8-10:d0",
+        "target:all:12-12:d0",
+        "target:build/app:14-18:d0",
+        "target:clean:20-21:d0",
+      ],
+    );
+
+    // Linear-time guards on adversarial inputs
+    const t0 = performance.now();
+    extractSymbols("adv.lua", `[${"=".repeat(60000)}[\n${"x = 1\n".repeat(500)}`);
+    extractSymbols("adv.m", `@implementation A\n- (void)${"a:".repeat(10000)}\n@end`);
+    extractSymbols("Makefile", `${"a ".repeat(10000)}:\n\t@true`);
+    assert.ok(performance.now() - t0 < 250, "ObjC/Lua/Makefile outliners stayed linear-time");
+  });
 });

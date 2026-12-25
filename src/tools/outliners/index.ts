@@ -10,6 +10,11 @@ import {
 import { extractGdScriptSymbols } from "./gdscript.js";
 import { extractGoSymbols, extractRustSymbols } from "./go-rust.js";
 import {
+  extractLuaSymbols,
+  extractMakefileSymbols,
+  extractObjCSymbols,
+} from "./objc-lua-make.js";
+import {
   extractAstroSymbols,
   extractCssSymbols,
   extractHtmlSymbols,
@@ -70,6 +75,16 @@ export function extractSymbolsFromLines(filePath: string, lines: string[]): Symb
     return extractDockerfileSymbols(lines);
   }
 
+  if (
+    base === "makefile" ||
+    base === "gnumakefile" ||
+    base.startsWith("makefile.") ||
+    ext === ".mk" ||
+    ext === ".mak"
+  ) {
+    return extractMakefileSymbols(lines);
+  }
+
   switch (ext) {
     case ".ts":
     case ".tsx":
@@ -117,6 +132,11 @@ export function extractSymbolsFromLines(filePath: string, lines: string[]): Symb
     case ".hpp":
     case ".hxx":
       return extractCLikeSymbols(lines, cLikeDialectForExt(ext));
+    case ".m":
+    case ".mm":
+      return extractObjCSymbols(lines);
+    case ".lua":
+      return extractLuaSymbols(lines);
     case ".sh":
     case ".bash":
     case ".zsh":
