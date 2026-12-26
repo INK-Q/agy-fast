@@ -7244,9 +7244,26 @@ function hasLeadingTabDisplayMarker(text) {
 function stripLeadingTabDisplayMarkers(line) {
   return line.replace(/^[\t →]+/, (ws) => ws.replace(/→/g, "	"));
 }
-function renderSnippetLine(lineText, showLeadingTabs) {
+function renderSnippetLine(lineText, showLeadingTabs, compareTargetLine) {
   const rendered = showLeadingTabs ? lineText.replace(/^[\t ]+/, (ws) => ws.replace(/\t/g, "\u2192")) : lineText;
-  return rendered.length > 160 ? `${sliceSafeChars(rendered, 157)}...` : rendered;
+  if (rendered.length <= 160) return rendered;
+  if (compareTargetLine !== void 0) {
+    const compareRendered = showLeadingTabs ? compareTargetLine.replace(/^[\t ]+/, (ws) => ws.replace(/\t/g, "\u2192")) : compareTargetLine;
+    let diffCol = 0;
+    const minLen = Math.min(rendered.length, compareRendered.length);
+    while (diffCol < minLen && rendered[diffCol] === compareRendered[diffCol]) {
+      diffCol++;
+    }
+    if (diffCol >= 140) {
+      const start = Math.max(0, diffCol - 40);
+      const end = Math.min(rendered.length, start + 150);
+      const prefix = start > 0 ? "..." : "";
+      const suffix = end < rendered.length ? "..." : "";
+      const slice = sliceSafeChars(rendered.slice(start), end - start);
+      return `${prefix}${slice}${suffix}`;
+    }
+  }
+  return `${sliceSafeChars(rendered, 157)}...`;
 }
 function formatNearbyLines(fileLines, startLine, endLine) {
   if (startLine === void 0 && endLine === void 0) return "";
@@ -7618,19 +7635,501 @@ function findClosestRegionSnippet(fileLines, normTarget, rangeStartLine, rangeEn
     }
   }
   if (bestStart < 0 || bestScore < 2.5) return "";
+  const rawTargetLines = normTarget.split("\n");
+  if (normTarget.endsWith("\n") && rawTargetLines.length > 1) {
+    rawTargetLines.pop();
+  }
+  const targetFirstNonBlankOffset = rawTargetLines.findIndex((l) => l.trim().length > 0);
+  const alignedFileStart = Math.max(
+    0,
+    bestStart - Math.max(0, targetFirstNonBlankOffset)
+  );
+  let firstDiffIdx = -1;
+  let firstDiffTargetLine;
+  let alignedMatches = 0;
+  for (let k = 0; k < rawTargetLines.length; k++) {
+    const fIdx = alignedFileStart + k;
+    if (fIdx >= fileLines.length) {
+      firstDiffIdx = Math.max(0, fileLines.length - 1);
+      firstDiffTargetLine = rawTargetLines[k];
+      break;
+    }
+    const fRaw = fileLines[fIdx];
+    const tRaw = rawTargetLines[k];
+    if (fRaw.trim() === tRaw.trim()) {
+      if (tRaw.trim().length > 0) alignedMatches++;
+    } else if (firstDiffIdx === -1) {
+      firstDiffIdx = fIdx;
+      firstDiffTargetLine = tRaw;
+    }
+  }
   const span = Math.min(Math.max(targetLines.length, 4), 8);
-  const from = Math.max(1, bestStart + 1 - 2);
-  const to = Math.min(fileLines.length, Math.min(from + 13, bestStart + 1 + span + 2));
+  const defaultFrom = Math.max(1, bestStart + 1 - 2);
+  const defaultTo = Math.min(
+    fileLines.length,
+    Math.min(defaultFrom + 13, bestStart + 1 + span + 2)
+  );
+  let from = defaultFrom;
+  let to = defaultTo;
+  let diffHeaderNote = "";
+  const firstDiffLine = firstDiffIdx >= 0 ? firstDiffIdx + 1 : -1;
+  if (firstDiffLine > 0 && alignedMatches >= 2 && (firstDiffLine < defaultFrom || firstDiffLine > defaultTo)) {
+    from = Math.max(1, firstDiffLine - 3);
+    to = Math.min(fileLines.length, Math.min(from + 11, firstDiffLine + 5));
+    diffHeaderNote = `first diff at L${firstDiffLine}; `;
+  }
   const showLeadingTabs = regionHasLeadingTab(fileLines, from, to);
   const tabLegend = showLeadingTabs ? TAB_MARKER_LEGEND : "";
   const snippet = [];
   for (let ln = from; ln <= to; ln++) {
     const lineText = fileLines[ln - 1] ?? "";
-    snippet.push(`    ${ln}: ${renderSnippetLine(lineText, showLeadingTabs)}`);
+    const compareLine = ln === firstDiffLine ? firstDiffTargetLine : void 0;
+    snippet.push(
+      `    ${ln}: ${renderSnippetLine(lineText, showLeadingTabs, compareLine)}`
+    );
   }
   return `
-  Closest match near line ${bestStart + 1} (lines ${from}-${to})${tabLegend}:
+  Closest match near line ${bestStart + 1} (${diffHeaderNote}lines ${from}-${to})${tabLegend}:
 ${snippet.join("\n")}`;
+}
+function getLeadingWs(line) {
+  let i = 0;
+  while (i < line.length && (line[i] === " " || line[i] === "	")) {
+    i++;
+  }
+  return line.slice(0, i);
+}
+function gcdInt(a, b) {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+function reindentReplacementLines(targetNonBlankLines, fileNonBlankLines, replLines) {
+  if (targetNonBlankLines.length === 0 || targetNonBlankLines.length !== fileNonBlankLines.length) {
+    return { ok: false };
+  }
+  const pairs = targetNonBlankLines.map((t, idx) => ({
+    lt: getLeadingWs(t),
+    lf: getLeadingWs(fileNonBlankLines[idx])
+  }));
+  const nonBlankRepl = replLines.filter((r) => r.trim().length > 0);
+  if (nonBlankRepl.length === 0) {
+    return { ok: true, lines: [...replLines] };
+  }
+  if (pairs.every((p) => p.lt === p.lf)) {
+    return { ok: true, lines: [...replLines] };
+  }
+  const firstPair = pairs[0];
+  const firstReplWs = getLeadingWs(nonBlankRepl[0]);
+  if (firstReplWs === firstPair.lf && firstPair.lt !== firstPair.lf) {
+    return { ok: false };
+  }
+  const targetHasTabs = pairs.some((p) => p.lt.includes("	"));
+  const targetHasSpaces = pairs.some((p) => p.lt.includes(" "));
+  const fileHasTabs = pairs.some((p) => p.lf.includes("	"));
+  const fileHasSpaces = pairs.some((p) => p.lf.includes(" "));
+  if (targetHasTabs && targetHasSpaces || fileHasTabs && fileHasSpaces) {
+    return { ok: false };
+  }
+  const replWsList = nonBlankRepl.map(getLeadingWs);
+  const replHasTabs = replWsList.some((w) => w.includes("	"));
+  const replHasSpaces = replWsList.some((w) => w.includes(" "));
+  if (replHasTabs && replHasSpaces) {
+    return { ok: false };
+  }
+  if (targetHasSpaces && !targetHasTabs && fileHasTabs && !fileHasSpaces) {
+    if (replHasTabs) return { ok: false };
+    for (const spPerTab of [2, 4, 8]) {
+      const unit = " ".repeat(spPerTab);
+      const allMatch = pairs.every(
+        (p) => p.lt.replaceAll(unit, "	") === p.lf
+      );
+      if (allMatch && replWsList.every((w) => w.length % spPerTab === 0)) {
+        return {
+          ok: true,
+          lines: replLines.map((r) => {
+            if (!r.trim()) return r;
+            const ws = getLeadingWs(r);
+            return `${"	".repeat(ws.length / spPerTab)}${r.slice(ws.length)}`;
+          })
+        };
+      }
+    }
+    return { ok: false };
+  }
+  if (targetHasTabs && !targetHasSpaces && fileHasSpaces && !fileHasTabs) {
+    if (replHasSpaces) return { ok: false };
+    for (const spPerTab of [2, 4, 8]) {
+      const unit = " ".repeat(spPerTab);
+      const allMatch = pairs.every(
+        (p) => p.lt.replaceAll("	", unit) === p.lf
+      );
+      if (allMatch) {
+        return {
+          ok: true,
+          lines: replLines.map((r) => {
+            if (!r.trim()) return r;
+            const ws = getLeadingWs(r);
+            return `${unit.repeat(ws.length)}${r.slice(ws.length)}`;
+          })
+        };
+      }
+    }
+    return { ok: false };
+  }
+  const useTab = fileHasTabs || targetHasTabs;
+  const indentChar = useTab ? "	" : " ";
+  const wrongChar = useTab ? " " : "	";
+  if (pairs.some((p) => p.lt.includes(wrongChar) || p.lf.includes(wrongChar)) || replWsList.some((w) => w.includes(wrongChar))) {
+    return { ok: false };
+  }
+  const distinctTargetIndents = new Set(pairs.map((p) => p.lt.length));
+  const distinctReplIndents = new Set(replWsList.map((w) => w.length));
+  const deltas = new Set(pairs.map((p) => p.lf.length - p.lt.length));
+  if (deltas.size === 1) {
+    const delta = [...deltas][0];
+    const allTargetZero = distinctTargetIndents.size === 1 && distinctTargetIndents.has(0);
+    const sameSingleLevel = distinctTargetIndents.size === 1 && distinctReplIndents.size === 1 && distinctReplIndents.has(pairs[0].lt.length);
+    const unambiguousShift = distinctTargetIndents.size >= 2 || allTargetZero || sameSingleLevel;
+    if (unambiguousShift) {
+      if (delta > 0) {
+        const prefix = indentChar.repeat(delta);
+        return {
+          ok: true,
+          lines: replLines.map((r) => r.trim() ? `${prefix}${r}` : r)
+        };
+      }
+      if (delta < 0) {
+        const rem = -delta;
+        if (replWsList.every((w) => w.length >= rem)) {
+          return {
+            ok: true,
+            lines: replLines.map((r) => r.trim() ? r.slice(rem) : r)
+          };
+        }
+      }
+    }
+  }
+  const nonZeroPairs = pairs.filter((p) => p.lt.length > 0);
+  const zeroPairsOk = pairs.every((p) => p.lt.length > 0 || p.lf.length === 0);
+  const distinctNonZeroTarget = new Set(nonZeroPairs.map((p) => p.lt.length));
+  if (zeroPairsOk && distinctNonZeroTarget.size >= 2) {
+    const ratios = /* @__PURE__ */ new Set();
+    let num = 0;
+    let den = 1;
+    let allNonZeroPositive = true;
+    for (const p of nonZeroPairs) {
+      if (p.lf.length === 0) {
+        allNonZeroPositive = false;
+        break;
+      }
+      const g = gcdInt(p.lf.length, p.lt.length);
+      num = p.lf.length / g;
+      den = p.lt.length / g;
+      ratios.add(`${num}/${den}`);
+    }
+    if (allNonZeroPositive && ratios.size === 1 && replWsList.every((w) => w.length * num % den === 0)) {
+      return {
+        ok: true,
+        lines: replLines.map((r) => {
+          if (!r.trim()) return r;
+          const ws = getLeadingWs(r);
+          return `${indentChar.repeat(ws.length * num / den)}${r.slice(ws.length)}`;
+        })
+      };
+    }
+  }
+  return { ok: false };
+}
+function preserveContextBlankLines(targetLines, matchedFileLines, replLines) {
+  const extractGaps = (lines) => {
+    const nb = [];
+    const gaps = [];
+    let cur = 0;
+    for (const line of lines) {
+      if (line.trim().length === 0) {
+        cur++;
+      } else {
+        if (nb.length > 0) gaps.push(cur);
+        nb.push(line.trim());
+        cur = 0;
+      }
+    }
+    return { nb, gaps };
+  };
+  const t = extractGaps(targetLines);
+  const f = extractGaps(matchedFileLines);
+  if (t.nb.length !== f.nb.length || t.nb.length < 2) {
+    return [...replLines];
+  }
+  const pairGaps = /* @__PURE__ */ new Map();
+  for (let i = 0; i < t.nb.length - 1; i++) {
+    const key = `${t.nb[i]}\0${t.nb[i + 1]}`;
+    if (pairGaps.has(key)) {
+      pairGaps.set(key, null);
+    } else {
+      pairGaps.set(key, { targetGap: t.gaps[i], fileGap: f.gaps[i] });
+    }
+  }
+  const nbIndices = [];
+  for (let i = 0; i < replLines.length; i++) {
+    if (replLines[i].trim().length > 0) {
+      nbIndices.push(i);
+    }
+  }
+  if (nbIndices.length < 2) return [...replLines];
+  const sameNonBlankCount = nbIndices.length === t.nb.length;
+  const out = replLines.slice(0, nbIndices[0] + 1);
+  for (let idx = 0; idx < nbIndices.length - 1; idx++) {
+    const i1 = nbIndices[idx];
+    const i2 = nbIndices[idx + 1];
+    const replGap = i2 - i1 - 1;
+    const trimmed1 = replLines[i1].trim();
+    const trimmed2 = replLines[i2].trim();
+    const key = `${trimmed1}\0${trimmed2}`;
+    let entry = pairGaps.get(key);
+    if (!entry && sameNonBlankCount && (trimmed1 === t.nb[idx] || trimmed2 === t.nb[idx + 1])) {
+      entry = { targetGap: t.gaps[idx], fileGap: f.gaps[idx] };
+    }
+    if (entry && replGap === entry.targetGap && entry.fileGap !== replGap) {
+      for (let b = 0; b < entry.fileGap; b++) out.push("");
+    } else {
+      for (let k = i1 + 1; k < i2; k++) out.push(replLines[k]);
+    }
+    out.push(replLines[i2]);
+  }
+  for (let k = nbIndices[nbIndices.length - 1] + 1; k < replLines.length; k++) {
+    out.push(replLines[k]);
+  }
+  return out;
+}
+function findUniqueWhitespaceNormalizedMatch(fileLines, lineStarts, normalizedContent, normTarget, normReplacement, rangeStartLine, rangeEndLine, preTrimmedFileLines) {
+  if (fileLines.length === 0 || !normTarget) return null;
+  const targetEndsWithNl = normTarget.endsWith("\n");
+  const rawTargetLines = normTarget.split("\n");
+  if (targetEndsWithNl && rawTargetLines.length > 1) {
+    rawTargetLines.pop();
+  }
+  const trimmedTargetLines = rawTargetLines.map((l) => l.trim());
+  const nonBlankTargetIndices = [];
+  for (let i = 0; i < trimmedTargetLines.length; i++) {
+    if (trimmedTargetLines[i].length > 0) nonBlankTargetIndices.push(i);
+  }
+  if (nonBlankTargetIndices.length === 0) return null;
+  const scanStart = Math.max(0, (rangeStartLine ?? 1) - 1);
+  const scanEnd = Math.min(
+    fileLines.length - 1,
+    (rangeEndLine ?? fileLines.length) - 1
+  );
+  if (scanStart > scanEnd) return null;
+  const scanLen = scanEnd - scanStart + 1;
+  if (scanLen > MAX_WS_SCAN_LINES) return null;
+  if ((hasLeadingTabDisplayMarker(normTarget) || hasLeadingTabDisplayMarker(normReplacement)) && fileHasLeadingTabSample(fileLines, scanStart, scanEnd)) {
+    return null;
+  }
+  const replEndsWithNl = normReplacement.endsWith("\n");
+  const rawReplLines = normReplacement.split("\n");
+  if (replEndsWithNl && rawReplLines.length > 1) {
+    rawReplLines.pop();
+  }
+  const trimmedReplLines = rawReplLines.map((l) => l.trim());
+  const nonBlankReplTrimmed = trimmedReplLines.filter((l) => l.length > 0);
+  const nonBlankTargetTrimmed = nonBlankTargetIndices.map(
+    (idx) => trimmedTargetLines[idx]
+  );
+  const isPureWhitespaceOrBlankEdit = nonBlankReplTrimmed.length === nonBlankTargetTrimmed.length && nonBlankReplTrimmed.every((l, idx) => l === nonBlankTargetTrimmed[idx]);
+  if (isPureWhitespaceOrBlankEdit) return null;
+  const hasValidPreTrimmed = preTrimmedFileLines !== void 0 && preTrimmedFileLines.length === fileLines.length;
+  let localTrimmed = null;
+  const getTrimmed = (idx) => {
+    if (hasValidPreTrimmed) return preTrimmedFileLines[idx];
+    if (localTrimmed === null) {
+      localTrimmed = new Array(scanLen);
+    }
+    const rel = idx - scanStart;
+    let val = localTrimmed[rel];
+    if (val === void 0) {
+      val = fileLines[idx].trim();
+      localTrimmed[rel] = val;
+    }
+    return val;
+  };
+  const buildSpanAndResult = (matchStartIdx2, matchEndIdx2, finalReplLines, mode) => {
+    const start = lineStarts[matchStartIdx2];
+    let end;
+    if (targetEndsWithNl) {
+      const endOfLine = lineStarts[matchEndIdx2] + fileLines[matchEndIdx2].length;
+      if (normalizedContent[endOfLine] !== "\n") return null;
+      end = endOfLine + 1;
+    } else {
+      end = lineStarts[matchEndIdx2] + fileLines[matchEndIdx2].length;
+    }
+    const joined = normReplacement === "" ? "" : `${finalReplLines.join("\n")}${replEndsWithNl ? "\n" : ""}`;
+    return {
+      start,
+      end,
+      replacement: joined,
+      mode,
+      startLine: matchStartIdx2 + 1,
+      endLine: matchEndIdx2 + 1
+    };
+  };
+  const M = rawTargetLines.length;
+  if (scanLen >= M) {
+    let anchorIdx = nonBlankTargetIndices[0];
+    let bestScore = -1;
+    for (const k of nonBlankTargetIndices) {
+      const line = trimmedTargetLines[k];
+      const hasIdent = /[A-Za-z0-9_$\u4e00-\u9fff]/.test(line);
+      const score = line.length + (hasIdent ? 1e3 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        anchorIdx = k;
+      }
+    }
+    const anchorText = trimmedTargetLines[anchorIdx];
+    const lastStart = scanEnd - M + 1;
+    let comparisons = 0;
+    let uniqueStart = -1;
+    let matchCount = 0;
+    let hitCap = false;
+    for (let s = scanStart; s <= lastStart; s++) {
+      if (getTrimmed(s + anchorIdx) !== anchorText) continue;
+      if (++comparisons > MAX_WS_COMPARISONS) {
+        hitCap = true;
+        break;
+      }
+      let allMatch = true;
+      for (let k = 0; k < M; k++) {
+        if (k === anchorIdx) continue;
+        if (getTrimmed(s + k) !== trimmedTargetLines[k]) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (!allMatch) continue;
+      matchCount++;
+      if (matchCount === 1) {
+        uniqueStart = s;
+      } else {
+        break;
+      }
+    }
+    if (!hitCap && matchCount === 1 && uniqueStart >= 0) {
+      const targetNB2 = nonBlankTargetIndices.map((idx) => rawTargetLines[idx]);
+      const fileNB2 = nonBlankTargetIndices.map(
+        (idx) => fileLines[uniqueStart + idx]
+      );
+      const reindented2 = reindentReplacementLines(
+        targetNB2,
+        fileNB2,
+        rawReplLines
+      );
+      if (reindented2.ok) {
+        return buildSpanAndResult(
+          uniqueStart,
+          uniqueStart + M - 1,
+          reindented2.lines,
+          "ws"
+        );
+      }
+      return null;
+    }
+    if (matchCount > 1 || hitCap) {
+      return null;
+    }
+  }
+  const K = nonBlankTargetTrimmed.length;
+  if (K < 2) return null;
+  const fileNonBlankIndices = [];
+  for (let i = scanStart; i <= scanEnd; i++) {
+    if (getTrimmed(i).length > 0) {
+      fileNonBlankIndices.push(i);
+    }
+  }
+  if (fileNonBlankIndices.length < K) return null;
+  let nbAnchorIdx = 0;
+  let nbBestScore = -1;
+  for (let k = 0; k < K; k++) {
+    const line = nonBlankTargetTrimmed[k];
+    const hasIdent = /[A-Za-z0-9_$\u4e00-\u9fff]/.test(line);
+    const score = line.length + (hasIdent ? 1e3 : 0);
+    if (score > nbBestScore) {
+      nbBestScore = score;
+      nbAnchorIdx = k;
+    }
+  }
+  const nbAnchorText = nonBlankTargetTrimmed[nbAnchorIdx];
+  const nbLastStart = fileNonBlankIndices.length - K;
+  let nbComparisons = 0;
+  let uniqueNbPos = -1;
+  let nbMatchCount = 0;
+  let nbHitCap = false;
+  for (let p = 0; p <= nbLastStart; p++) {
+    if (getTrimmed(fileNonBlankIndices[p + nbAnchorIdx]) !== nbAnchorText) {
+      continue;
+    }
+    if (++nbComparisons > MAX_WS_COMPARISONS) {
+      nbHitCap = true;
+      break;
+    }
+    let allMatch = true;
+    for (let k = 0; k < K; k++) {
+      if (k === nbAnchorIdx) continue;
+      if (getTrimmed(fileNonBlankIndices[p + k]) !== nonBlankTargetTrimmed[k]) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (!allMatch) continue;
+    nbMatchCount++;
+    if (nbMatchCount === 1) {
+      uniqueNbPos = p;
+    } else {
+      break;
+    }
+  }
+  if (nbHitCap || nbMatchCount !== 1 || uniqueNbPos < 0) {
+    return null;
+  }
+  let matchStartIdx = fileNonBlankIndices[uniqueNbPos];
+  let matchEndIdx = fileNonBlankIndices[uniqueNbPos + K - 1];
+  const targetLeadingBlanks = nonBlankTargetIndices[0];
+  const targetTrailingBlanks = rawTargetLines.length - 1 - nonBlankTargetIndices[K - 1];
+  let addedLead = 0;
+  while (addedLead < targetLeadingBlanks && matchStartIdx > scanStart && getTrimmed(matchStartIdx - 1).length === 0) {
+    matchStartIdx--;
+    addedLead++;
+  }
+  let addedTrail = 0;
+  while (addedTrail < targetTrailingBlanks && matchEndIdx < scanEnd && getTrimmed(matchEndIdx + 1).length === 0) {
+    matchEndIdx++;
+    addedTrail++;
+  }
+  const targetNB = nonBlankTargetIndices.map((idx) => rawTargetLines[idx]);
+  const fileNB = [];
+  for (let k = 0; k < K; k++) {
+    fileNB.push(fileLines[fileNonBlankIndices[uniqueNbPos + k]]);
+  }
+  const reindented = reindentReplacementLines(targetNB, fileNB, rawReplLines);
+  if (!reindented.ok) return null;
+  const matchedFileSlice = fileLines.slice(matchStartIdx, matchEndIdx + 1);
+  const preservedLines = preserveContextBlankLines(
+    rawTargetLines,
+    matchedFileSlice,
+    reindented.lines
+  );
+  return buildSpanAndResult(
+    matchStartIdx,
+    matchEndIdx,
+    preservedLines,
+    "blank-line"
+  );
 }
 function hasOverlappingMatch(content, target, offset, limitEnd) {
   if (target.length <= 1) return false;
@@ -7644,6 +8143,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
   }
   const spans = [];
   const shiftedHunks = [];
+  const normalizedHunks = [];
   const errors = [];
   let cachedFileLines = null;
   let cachedTrimmedFileLines = null;
@@ -7779,6 +8279,58 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
           const effEnd = hunk.endLine ?? lineStarts.length;
           const fileLines = getFileLines();
           const trimmedFileLines = getTrimmedFileLines();
+          if (!hunk.replaceAll) {
+            const wsInRange = findUniqueWhitespaceNormalizedMatch(
+              fileLines,
+              lineStarts,
+              normalizedContent,
+              normTarget,
+              normReplacement,
+              effStart,
+              effEnd,
+              trimmedFileLines
+            );
+            if (wsInRange) {
+              const tag = wsInRange.mode === "ws" ? "ws" : "blank-line";
+              const lbl = wsInRange.startLine === wsInRange.endLine ? `L${wsInRange.startLine}` : `L${wsInRange.startLine}-${wsInRange.endLine}`;
+              normalizedHunks.push(`${tag} ${lbl}`);
+              spans.push({
+                start: wsInRange.start,
+                end: wsInRange.end,
+                replacement: wsInRange.replacement,
+                hunkIndex: idx
+              });
+              continue;
+            }
+            const wsGlobal = findUniqueWhitespaceNormalizedMatch(
+              fileLines,
+              lineStarts,
+              normalizedContent,
+              normTarget,
+              normReplacement,
+              void 0,
+              void 0,
+              trimmedFileLines
+            );
+            if (wsGlobal) {
+              const driftLines = wsGlobal.endLine < effStart ? effStart - wsGlobal.endLine : wsGlobal.startLine > effEnd ? wsGlobal.startLine - effEnd : 0;
+              if (driftLines <= MAX_DRIFT_RECOVERY_LINES) {
+                const tag = wsGlobal.mode === "ws" ? "ws" : "blank-line";
+                const toLbl = wsGlobal.startLine === wsGlobal.endLine ? `L${wsGlobal.startLine}` : `L${wsGlobal.startLine}-${wsGlobal.endLine}`;
+                const fromLbl = hunk.endLine === void 0 && effStart > lineStarts.length ? `L${effStart}+` : effStart === effEnd ? `L${effStart}` : `L${effStart}-${effEnd}`;
+                normalizedHunks.push(
+                  driftLines > 0 ? `${tag} ${fromLbl}->${toLbl}` : `${tag} ${toLbl}`
+                );
+                spans.push({
+                  start: wsGlobal.start,
+                  end: wsGlobal.end,
+                  replacement: wsGlobal.replacement,
+                  hunkIndex: idx
+                });
+                continue;
+              }
+            }
+          }
           const outStart = fileLines.length > MAX_WS_SCAN_LINES ? Math.max(1, effStart - HUGE_FILE_FALLBACK_WINDOW_RADIUS) : void 0;
           const outEnd = fileLines.length > MAX_WS_SCAN_LINES ? Math.min(fileLines.length, effEnd + HUGE_FILE_FALLBACK_WINDOW_RADIUS) : void 0;
           const wsHint = detectWhitespaceMismatchHint(
@@ -7819,6 +8371,30 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
       } else {
         const fileLines = getFileLines();
         const trimmedFileLines = getTrimmedFileLines();
+        if (!hunk.replaceAll) {
+          const wsMatch = findUniqueWhitespaceNormalizedMatch(
+            fileLines,
+            lineStarts,
+            normalizedContent,
+            normTarget,
+            normReplacement,
+            void 0,
+            void 0,
+            trimmedFileLines
+          );
+          if (wsMatch) {
+            const tag = wsMatch.mode === "ws" ? "ws" : "blank-line";
+            const lbl = wsMatch.startLine === wsMatch.endLine ? `L${wsMatch.startLine}` : `L${wsMatch.startLine}-${wsMatch.endLine}`;
+            normalizedHunks.push(`${tag} ${lbl}`);
+            spans.push({
+              start: wsMatch.start,
+              end: wsMatch.end,
+              replacement: wsMatch.replacement,
+              hunkIndex: idx
+            });
+            continue;
+          }
+        }
         const wsHint = detectWhitespaceMismatchHint(
           fileLines,
           normTarget,
@@ -7853,8 +8429,31 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
           `${displayPath} hunk #${idx + 1}: target has overlapping matches (line: ${lines}). Include more surrounding text to make the match unambiguous. Set replaceAll: true only if non-overlapping matches in scope should all change.`
         );
       } else {
+        const fileLines = getFileLines();
+        const previewItems = [];
+        const maxPreviews = Math.min(foundOffsets.length, 5);
+        for (let m = 0; m < maxPreviews; m++) {
+          const off = foundOffsets[m];
+          const mStartLine = offsetToLine(lineStarts, off);
+          const mEndLine = offsetToLine(
+            lineStarts,
+            normTarget.length > 0 ? off + normTarget.length - 1 : off
+          );
+          const prevLine = mStartLine > 1 ? (fileLines[mStartLine - 2] ?? "").trim() : "";
+          const curLine = (fileLines[mStartLine - 1] ?? "").trim();
+          const nextLine = mEndLine < fileLines.length ? (fileLines[mEndLine] ?? "").trim() : "";
+          const parts = [];
+          if (prevLine) parts.push(`${mStartLine - 1}: ${sliceSafeChars(prevLine, 70)}`);
+          parts.push(`${mStartLine}: ${sliceSafeChars(curLine, 80)}`);
+          if (nextLine) parts.push(`${mEndLine + 1}: ${sliceSafeChars(nextLine, 70)}`);
+          previewItems.push(`    [L${mStartLine}${mEndLine > mStartLine ? `-${mEndLine}` : ""}] ${parts.join(" | ")}`);
+        }
+        const previewSuffix = previewItems.length > 0 ? `
+  Match contexts:
+${previewItems.join("\n")}${foundOffsets.length > maxPreviews ? `
+    ... (+${foundOffsets.length - maxPreviews} more)` : ""}` : "";
         errors.push(
-          `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). Narrow the line bounds or include more surrounding text. Set replaceAll: true only if every match in scope should change.`
+          `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). Narrow the line bounds or include more surrounding text. Set replaceAll: true only if every match in scope should change.${previewSuffix}`
         );
       }
       continue;
@@ -7874,6 +8473,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
       appliedMatches: 0,
       spans: [],
       shiftedHunks: [],
+      normalizedHunks: [],
       errors
     };
   }
@@ -7894,6 +8494,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
       appliedMatches: 0,
       spans: [],
       shiftedHunks: [],
+      normalizedHunks: [],
       errors
     };
   }
@@ -7910,6 +8511,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
     appliedMatches: spans.length,
     spans,
     shiftedHunks,
+    normalizedHunks,
     errors: []
   };
 }
@@ -9266,13 +9868,15 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       created: false,
       isNoOp,
       ...planned.shiftedHunks.length > 0 ? { shiftedHunks: planned.shiftedHunks } : {},
+      ...planned.normalizedHunks.length > 0 ? { normalizedHunks: planned.normalizedHunks } : {},
       diffText
     });
   }
   const bestEffort = Boolean(input.bestEffort);
   if (errors.length > 0 && (!bestEffort || plans.length === 0)) {
     const heading = bestEffort ? "Edit aborted (0 files modified):" : "Atomic edit aborted (0 files modified):";
-    const prefix = `${heading}
+    const multiFileTip = !bestEffort && mergedByPath.size > 1 && plans.length > 0 ? ` (${plans.length}/${mergedByPath.size} other file${plans.length === 1 ? "" : "s"} valid \u2014 pass bestEffort: true to apply valid files and only retry failed ones)` : "";
+    const prefix = `${heading}${multiFileTip}
 Retry the full corrected batch.`;
     const hasSchemaTypeError = errors.some(
       (e) => e.includes("'target' must be") || e.includes("'replacement' must be") || e.includes("must be an object with 'target' and 'replacement'")
@@ -9311,8 +9915,15 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       return `- ${p.relPath}: unchanged (no-op: replacement identical to target)`;
     }
     const deltaStr = p.lineDelta >= 0 ? `+${p.lineDelta}` : `${p.lineDelta}`;
-    const shiftedNote = p.shiftedHunks && p.shiftedHunks.length > 0 ? `; auto-shifted ${p.shiftedHunks.join(", ")}` : "";
-    const action = p.created ? "created" : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${shiftedNote})`;
+    const notes = [];
+    if (p.shiftedHunks && p.shiftedHunks.length > 0) {
+      notes.push(`auto-shifted ${p.shiftedHunks.join(", ")}`);
+    }
+    if (p.normalizedHunks && p.normalizedHunks.length > 0) {
+      notes.push(`auto-matched ${p.normalizedHunks.join(", ")}`);
+    }
+    const recoveryNote = notes.length > 0 ? `; ${notes.join("; ")}` : "";
+    const action = p.created ? "created" : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${recoveryNote})`;
     return `- ${p.relPath}: ${action}, lines ${deltaStr}`;
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
@@ -21379,10 +21990,17 @@ async function runReadSlices(input, outlineMode = "outline") {
   const formatEncodingTag = (encoding) => encoding === "gb18030" ? " [encoding: gb18030 (read-only)]" : "";
   const sectionEntries = [];
   if (outlines.length > 0) {
+    const seenOutlinePaths = /* @__PURE__ */ new Set();
+    const uniqueOutlines = [];
+    for (const rawPath of outlines) {
+      const absPath = resolvePath(rawPath, baseCwd);
+      if (seenOutlinePaths.has(absPath)) continue;
+      seenOutlinePaths.add(absPath);
+      const relPath = toPosixPath(path13.relative(baseCwd, absPath)) || path13.basename(absPath);
+      uniqueOutlines.push({ absPath, relPath });
+    }
     const outlineResults = await Promise.all(
-      outlines.map(async (rawPath) => {
-        const absPath = resolvePath(rawPath, baseCwd);
-        const relPath = toPosixPath(path13.relative(baseCwd, absPath)) || path13.basename(absPath);
+      uniqueOutlines.map(async ({ absPath, relPath }) => {
         try {
           let checkedOutlineCache = false;
           if (outlineMode === "outline" && !fileCache.has(absPath)) {
@@ -21431,54 +22049,92 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
     sectionEntries.push(...outlineResults);
   }
   if (slices.length > 0) {
-    const sliceResults = await Promise.all(
-      slices.map(async (req) => {
-        if (!req || typeof req.path !== "string" || !req.path.trim()) {
-          return {
-            kind: "error",
-            fullText: "## Slice: (invalid)\nERROR: 'path' must be a non-empty string"
-          };
-        }
-        const absPath = resolvePath(req.path, baseCwd);
-        const relPath = toPosixPath(path13.relative(baseCwd, absPath)) || path13.basename(absPath);
-        if (!Array.isArray(req.ranges) || req.ranges.length === 0) {
-          return {
-            kind: "error",
-            fullText: `## Slice: ${relPath}
+    const mergedGroups = [];
+    const groupByAbsPath = /* @__PURE__ */ new Map();
+    for (const req of slices) {
+      if (!req || typeof req.path !== "string" || !req.path.trim()) {
+        mergedGroups.push({
+          invalid: true,
+          errorText: "## Slice: (invalid)\nERROR: 'path' must be a non-empty string"
+        });
+        continue;
+      }
+      const absPath = resolvePath(req.path, baseCwd);
+      const relPath = toPosixPath(path13.relative(baseCwd, absPath)) || path13.basename(absPath);
+      if (!Array.isArray(req.ranges) || req.ranges.length === 0) {
+        mergedGroups.push({
+          invalid: true,
+          errorText: `## Slice: ${relPath}
 ERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`
-          };
+        });
+        continue;
+      }
+      const existing = groupByAbsPath.get(absPath);
+      if (existing) {
+        existing.ranges.push(...req.ranges);
+      } else {
+        const group = {
+          invalid: false,
+          absPath,
+          relPath,
+          ranges: [...req.ranges]
+        };
+        groupByAbsPath.set(absPath, group);
+        mergedGroups.push(group);
+      }
+    }
+    const sliceResults = await Promise.all(
+      mergedGroups.map(async (group) => {
+        if (group.invalid) {
+          return { kind: "error", fullText: group.errorText };
         }
+        const { absPath, relPath, ranges } = group;
         try {
           const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
-          const blocks = [];
+          const errorBlocks = [];
+          const validClamped = [];
           let hasValidRange = false;
-          for (const range of req.ranges) {
+          for (const range of ranges) {
             if (!Array.isArray(range) || range.length < 2) {
-              blocks.push("ERROR: each range must be [startLine, endLine]");
+              errorBlocks.push("ERROR: each range must be [startLine, endLine]");
               continue;
             }
             const rawStart = Math.trunc(Number(range[0]));
             const rawEnd = Math.trunc(Number(range[1]));
             if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) {
-              blocks.push(`ERROR: invalid range [${String(range[0])}, ${String(range[1])}]`);
+              errorBlocks.push(`ERROR: invalid range [${String(range[0])}, ${String(range[1])}]`);
               continue;
             }
             const start = Math.max(1, rawStart);
             const end = Math.min(totalLines, rawEnd);
             if (start > totalLines) {
               hasValidRange = true;
-              blocks.push(
+              errorBlocks.push(
                 `--- L${rawStart}-L${rawEnd} (out of bounds; file has ${totalLines} lines) ---`
               );
               continue;
             }
             if (end < start) {
-              blocks.push(
+              errorBlocks.push(
                 `ERROR: startLine (${rawStart}) > endLine (${rawEnd})`
               );
               continue;
             }
+            validClamped.push([start, end]);
+          }
+          validClamped.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+          const coalesced = [];
+          for (const [start, end] of validClamped) {
+            const prev = coalesced[coalesced.length - 1];
+            if (prev && start <= prev[1] + 1) {
+              prev[1] = Math.max(prev[1], end);
+            } else {
+              coalesced.push([start, end]);
+            }
+          }
+          const blocks = [];
+          for (const [start, end] of coalesced) {
             hasValidRange = true;
             const width = String(end).length;
             const snippet = [`--- L${start}-L${end} (of ${totalLines}) ---`];
@@ -21488,6 +22144,7 @@ ERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`
             }
             blocks.push(snippet.join("\n"));
           }
+          blocks.push(...errorBlocks);
           return {
             kind: hasValidRange ? "static" : "error",
             fullText: `## Slice: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}

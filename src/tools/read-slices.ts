@@ -800,13 +800,20 @@ export async function runReadSlices(
 
   const sectionEntries: RenderedSection[] = [];
 
-  // Process outlines concurrently (extract full symbols without static per-file pre-cut)
+  // Process outlines concurrently (deduplicated by resolved path, preserving first-seen order)
   if (outlines.length > 0) {
+    const seenOutlinePaths = new Set<string>();
+    const uniqueOutlines: { absPath: string; relPath: string }[] = [];
+    for (const rawPath of outlines) {
+      const absPath = resolvePath(rawPath, baseCwd);
+      if (seenOutlinePaths.has(absPath)) continue;
+      seenOutlinePaths.add(absPath);
+      const relPath =
+        toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
+      uniqueOutlines.push({ absPath, relPath });
+    }
     const outlineResults = await Promise.all(
-      outlines.map(async (rawPath): Promise<RenderedSection> => {
-        const absPath = resolvePath(rawPath, baseCwd);
-        const relPath =
-          toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
+      uniqueOutlines.map(async ({ absPath, relPath }): Promise<RenderedSection> => {
         try {
           let checkedOutlineCache = false;
           if (outlineMode === "outline" && !fileCache.has(absPath)) {
@@ -857,60 +864,106 @@ export async function runReadSlices(
     sectionEntries.push(...outlineResults);
   }
 
-  // Process slices concurrently
-  if (slices.length > 0) {
-    const sliceResults = await Promise.all(
-      slices.map(async (req): Promise<RenderedSection> => {
-        if (!req || typeof req.path !== "string" || !req.path.trim()) {
-          return {
-            kind: "error",
-            fullText: "## Slice: (invalid)\nERROR: 'path' must be a non-empty string",
-          };
-        }
-        const absPath = resolvePath(req.path, baseCwd);
-        const relPath =
-          toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
+  // Merge slice requests targeting the same resolved path (preserving first-seen order)
+  // while keeping invalid entries intact so validation errors still surface clearly.
+  type NormalizedSliceGroup =
+    | { invalid: true; errorText: string }
+    | { invalid: false; absPath: string; relPath: string; ranges: [number, number][] };
 
-        if (!Array.isArray(req.ranges) || req.ranges.length === 0) {
-          return {
-            kind: "error",
-            fullText: `## Slice: ${relPath}\nERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`,
-          };
+  if (slices.length > 0) {
+    const mergedGroups: NormalizedSliceGroup[] = [];
+    const groupByAbsPath = new Map<string, Extract<NormalizedSliceGroup, { invalid: false }>>();
+    for (const req of slices) {
+      if (!req || typeof req.path !== "string" || !req.path.trim()) {
+        mergedGroups.push({
+          invalid: true,
+          errorText: "## Slice: (invalid)\nERROR: 'path' must be a non-empty string",
+        });
+        continue;
+      }
+      const absPath = resolvePath(req.path, baseCwd);
+      const relPath =
+        toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
+      if (!Array.isArray(req.ranges) || req.ranges.length === 0) {
+        mergedGroups.push({
+          invalid: true,
+          errorText: `## Slice: ${relPath}\nERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`,
+        });
+        continue;
+      }
+      const existing = groupByAbsPath.get(absPath);
+      if (existing) {
+        existing.ranges.push(...req.ranges);
+      } else {
+        const group: Extract<NormalizedSliceGroup, { invalid: false }> = {
+          invalid: false,
+          absPath,
+          relPath,
+          ranges: [...req.ranges],
+        };
+        groupByAbsPath.set(absPath, group);
+        mergedGroups.push(group);
+      }
+    }
+
+    // Process merged slice groups concurrently
+    const sliceResults = await Promise.all(
+      mergedGroups.map(async (group): Promise<RenderedSection> => {
+        if (group.invalid) {
+          return { kind: "error", fullText: group.errorText };
         }
+        const { absPath, relPath, ranges } = group;
 
         try {
           const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
-          const blocks: string[] = [];
+          const errorBlocks: string[] = [];
+          const validClamped: [number, number][] = [];
           let hasValidRange = false;
 
-          for (const range of req.ranges) {
+          for (const range of ranges) {
             if (!Array.isArray(range) || range.length < 2) {
-              blocks.push("ERROR: each range must be [startLine, endLine]");
+              errorBlocks.push("ERROR: each range must be [startLine, endLine]");
               continue;
             }
             const rawStart = Math.trunc(Number(range[0]));
             const rawEnd = Math.trunc(Number(range[1]));
             if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) {
-              blocks.push(`ERROR: invalid range [${String(range[0])}, ${String(range[1])}]`);
+              errorBlocks.push(`ERROR: invalid range [${String(range[0])}, ${String(range[1])}]`);
               continue;
             }
             const start = Math.max(1, rawStart);
             const end = Math.min(totalLines, rawEnd);
             if (start > totalLines) {
               hasValidRange = true;
-              blocks.push(
+              errorBlocks.push(
                 `--- L${rawStart}-L${rawEnd} (out of bounds; file has ${totalLines} lines) ---`,
               );
               continue;
             }
             if (end < start) {
-              blocks.push(
+              errorBlocks.push(
                 `ERROR: startLine (${rawStart}) > endLine (${rawEnd})`,
               );
               continue;
             }
+            validClamped.push([start, end]);
+          }
 
+          // Sort and coalesce overlapping or adjacent ranges to eliminate duplicate lines
+          validClamped.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+          const coalesced: [number, number][] = [];
+          for (const [start, end] of validClamped) {
+            const prev = coalesced[coalesced.length - 1];
+            if (prev && start <= prev[1] + 1) {
+              prev[1] = Math.max(prev[1], end);
+            } else {
+              coalesced.push([start, end]);
+            }
+          }
+
+          const blocks: string[] = [];
+          for (const [start, end] of coalesced) {
             hasValidRange = true;
             const width = String(end).length;
             const snippet: string[] = [`--- L${start}-L${end} (of ${totalLines}) ---`];
@@ -920,6 +973,7 @@ export async function runReadSlices(
             }
             blocks.push(snippet.join("\n"));
           }
+          blocks.push(...errorBlocks);
 
           return {
             kind: hasValidRange ? "static" : "error",
