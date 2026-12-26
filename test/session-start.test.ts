@@ -2253,4 +2253,119 @@ describe("session-start hook", () => {
       await fs.rm(cacheDir, { recursive: true, force: true });
     }
   });
+
+  it("orders static sections before Git: (uncapped and capped) and preserves byte-identical prompt-cache prefix across git edits/commits", async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-snap-static-first-"));
+    try {
+      await fs.mkdir(path.join(repoDir, "src"), { recursive: true });
+      await fs.mkdir(path.join(repoDir, "packages", "core"), { recursive: true });
+      await fs.mkdir(path.join(repoDir, "docs"), { recursive: true });
+      await fs.writeFile(
+        path.join(repoDir, "package.json"),
+        JSON.stringify({
+          name: "prefix-stable-app",
+          workspaces: ["packages/*"],
+          scripts: { build: "tsc", test: "node --test", lint: "eslint .", check: "tsc --noEmit" },
+        }),
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(repoDir, "packages", "core", "package.json"),
+        JSON.stringify({ name: "@stable/core" }),
+        "utf8",
+      );
+      await fs.writeFile(path.join(repoDir, "docs", "AGENTS.md"), "# docs rules\n", "utf8");
+      await fs.writeFile(path.join(repoDir, "src", "index.ts"), "export const v = 1;\n", "utf8");
+      for (let i = 0; i < 6; i++) {
+        await fs.writeFile(path.join(repoDir, "docs", `guide-${i}.md`), `# guide ${i}\n`, "utf8");
+      }
+
+      execFileSync("git", ["init", "-q"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      execFileSync("git", ["add", "."], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "feat: initial baseline commit for prefix check"], {
+        cwd: repoDir,
+      });
+
+      const uncapped = await buildWorkspaceSnapshot(repoDir, {
+        maxChars: 4000,
+        maxBytes: 4000,
+        scanTimeoutMs: 2500,
+      });
+      assert.ok(uncapped);
+
+      const expectedOrder = [
+        "[agy-fast startup snapshot]",
+        "\nProject:\n",
+        "\nEnv: ",
+        "\nWorkspaces: ",
+        "\nRules: ",
+        "\nLayout (2 levels):\n",
+        "\nGit: ",
+      ];
+      let prevIdx = -1;
+      for (const marker of expectedOrder) {
+        const idx = uncapped.indexOf(marker);
+        assert.ok(idx > prevIdx, `Expected ${JSON.stringify(marker)} after index ${prevIdx} in:\n${uncapped}`);
+        prevIdx = idx;
+      }
+
+      // Byte-capped path must also place every present static section before Git: without starving Git:
+      const cap = 460;
+      assert.ok(Buffer.byteLength(uncapped, "utf8") > cap);
+      const capped = await buildWorkspaceSnapshot(repoDir, {
+        maxChars: cap,
+        maxBytes: cap,
+        scanTimeoutMs: 2500,
+      });
+      assert.ok(capped);
+      assert.ok(Buffer.byteLength(capped, "utf8") <= cap);
+      const cappedGitIdx = capped.indexOf("\nGit: ");
+      assert.ok(cappedGitIdx > 0, `Expected Git: in capped snapshot:\n${capped}`);
+      for (const marker of ["\nProject:\n", "\nEnv: ", "\nLayout (2 levels):\n"]) {
+        const idx = capped.indexOf(marker);
+        assert.ok(idx > 0 && idx < cappedGitIdx, `Expected ${JSON.stringify(marker)} before Git: in:\n${capped}`);
+      }
+      for (const optionalMarker of ["\nWorkspaces: ", "\nRules: "]) {
+        const idx = capped.indexOf(optionalMarker);
+        if (idx !== -1) {
+          assert.ok(idx < cappedGitIdx, `Expected ${JSON.stringify(optionalMarker)} before Git: in:\n${capped}`);
+        }
+      }
+
+      // Prompt-cache prefix stability: dirty edit + new commit only change the trailing Git: section
+      const snapA = await buildWorkspaceSnapshot(repoDir, { scanTimeoutMs: 2500 });
+      assert.ok(snapA);
+
+      await fs.writeFile(path.join(repoDir, "src", "index.ts"), "export const v = 2;\n", "utf8");
+      const snapB = await buildWorkspaceSnapshot(repoDir, { scanTimeoutMs: 2500 });
+      assert.ok(snapB);
+
+      execFileSync("git", ["add", "src/index.ts"], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "chore: bump v to 2"], { cwd: repoDir });
+      const snapC = await buildWorkspaceSnapshot(repoDir, { scanTimeoutMs: 2500 });
+      assert.ok(snapC);
+
+      const prefixBeforeGit = (s: string) => {
+        const idx = s.indexOf("\nGit:");
+        assert.ok(idx > 0, `Missing \\nGit: in snapshot:\n${s}`);
+        return s.slice(0, idx);
+      };
+
+      assert.notEqual(snapB, snapA);
+      assert.notEqual(snapC, snapA);
+      assert.notEqual(snapC, snapB);
+      assert.deepEqual(
+        Buffer.from(prefixBeforeGit(snapB), "utf8"),
+        Buffer.from(prefixBeforeGit(snapA), "utf8"),
+      );
+      assert.deepEqual(
+        Buffer.from(prefixBeforeGit(snapC), "utf8"),
+        Buffer.from(prefixBeforeGit(snapA), "utf8"),
+      );
+    } finally {
+      await fs.rm(repoDir, { recursive: true, force: true });
+    }
+  });
 });

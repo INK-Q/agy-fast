@@ -2100,14 +2100,15 @@ export async function buildWorkspaceSnapshot(
   const { projectSummary, envSummary, workspacesSummary } = projectAndEnv;
 
   const header = `[agy-fast startup snapshot] Workspace: ${workspaceDir}`;
+  // Assemble static/low-churn sections before volatile Git status/commits for prompt-cache prefix stability.
   const sections = [
     header,
-    gitSummary,
     projectSummary,
     envSummary,
     workspacesSummary,
     rulesSummary,
     treeSummary,
+    gitSummary,
   ].filter((s): s is string => Boolean(s));
 
   if (sections.length <= 1) return null;
@@ -2206,7 +2207,15 @@ export async function buildWorkspaceSnapshot(
     budgetLeft -= Buffer.byteLength(treePart, "utf8");
   }
 
-  let assembled = [header, gitPart, projectPart, envPart, workspacesPart, rulesPart, treePart]
+  let assembled = [
+    header,
+    projectPart,
+    envPart,
+    workspacesPart,
+    rulesPart,
+    treePart,
+    gitPart,
+  ]
     .filter(Boolean)
     .join("\n");
   if (assembled.length > maxChars) {
