@@ -3905,6 +3905,7 @@ async function resolveUpdaterSettings(env = process.env) {
   const channel = envChan ?? cfgChan ?? "release";
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
+  const hasExplicitToolLoading = Boolean(envToolLoading ?? cfgToolLoading);
   const toolLoading = envToolLoading ?? cfgToolLoading ?? "eager";
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
   const cfgTools = parseConfiguredTools(cfg.tools);
@@ -3926,6 +3927,7 @@ async function resolveUpdaterSettings(env = process.env) {
     channel,
     repoUrl,
     toolLoading,
+    hasExplicitToolLoading,
     toolProfile,
     tools,
     rulesProfile,

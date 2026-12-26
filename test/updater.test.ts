@@ -2541,4 +2541,82 @@ rl.on("line", (line) => {
     await assert.rejects(fs.access(path.join(outsideScriptsDir, ".rules-default.md")));
     assert.equal(await readInstalledVersion(symlinkScriptsPlugin), "0.2.0");
   });
+
+  it("preserves lazy mcp_config.json when auto-updating copied isolated ACP profiles and migrates POSIX symlinked ACP profiles on update (#185)", async () => {
+    const acpHome = path.join(rootTmp, "acp-auto-update-home");
+    const primaryPluginDir = path.join(acpHome, ".gemini", "config", "plugins", "agy-fast");
+    const t3ProfileRoot = path.join(
+      acpHome,
+      ".t3",
+      "userdata",
+      "providers",
+      "antigravity",
+      "acpauto12345678",
+    );
+    const t3PluginDir = path.join(t3ProfileRoot, "config", "plugins", "agy-fast");
+    await fs.mkdir(path.join(t3ProfileRoot, "antigravity-acp"), { recursive: true });
+    await copyRuntimeFixture(primaryPluginDir, "0.2.0", "primary-0.2.0");
+    await copyRuntimeFixture(t3PluginDir, "0.2.0", "t3-0.2.0");
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: acpHome,
+      USERPROFILE: acpHome,
+      AGY_FAST_REPO: originRepoUrl,
+    };
+    delete env.GEMINI_HOME;
+    delete env.ANTIGRAVITY_APP_DATA_DIR;
+    delete env.AGY_FAST_TOOL_LOADING;
+    delete env.AGY_FAST_CACHE_DIR;
+    delete env.AGY_FAST_FORCE_ISOLATED_COPY;
+
+    // 1. Direct runPluginUpdate on an isolated T3 Code ACP copied dir keeps lazy mcp_config.json
+    //    when no explicit toolLoading override is saved, while primary Desktop keeps eager.
+    const isoRes = await runPluginUpdate({
+      pluginDir: t3PluginDir,
+      repoUrl: originRepoUrl,
+      env,
+    });
+    assert.equal(isoRes.status, "updated");
+    assert.equal(await readInstalledVersion(t3PluginDir), "0.3.0");
+    const t3Mcp = JSON.parse(await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"));
+    assert.equal(t3Mcp.mcpServers.fast.tools, undefined);
+
+    const primaryRes = await runPluginUpdate({
+      pluginDir: primaryPluginDir,
+      repoUrl: originRepoUrl,
+      env,
+    });
+    assert.equal(primaryRes.status, "updated");
+    const primaryMcp = JSON.parse(
+      await fs.readFile(path.join(primaryPluginDir, "mcp_config.json"), "utf8"),
+    );
+    assert.equal(primaryMcp.mcpServers.fast.tools.batch_search.eager, true);
+
+    // 2. Up-to-date `install.mjs update` on POSIX migrates a legacy symlinked T3 Code ACP profile
+    //    into a lazy copied directory and then no-ops once already synced.
+    if (process.platform !== "win32") {
+      await fs.rm(t3PluginDir, { recursive: true, force: true });
+      await fs.symlink(primaryPluginDir, t3PluginDir, "dir");
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), true);
+
+      const migrateOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "update"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(migrateOut, /Synced T3 Code ACP \(acpauto1\) \(copied\)/);
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+      const migratedMcp = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(migratedMcp.mcpServers.fast.tools, undefined);
+
+      const noopOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "update"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(noopOut, /already up to date/);
+      assert.doesNotMatch(noopOut, /Synced T3 Code ACP/);
+    }
+  });
 });

@@ -1599,6 +1599,7 @@ async function resolveUpdaterSettings(env = process.env) {
   const channel = envChan ?? cfgChan ?? "release";
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
+  const hasExplicitToolLoading = Boolean(envToolLoading ?? cfgToolLoading);
   const toolLoading = envToolLoading ?? cfgToolLoading ?? "eager";
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
   const cfgTools = parseConfiguredTools(cfg.tools);
@@ -1620,11 +1621,35 @@ async function resolveUpdaterSettings(env = process.env) {
     channel,
     repoUrl,
     toolLoading,
+    hasExplicitToolLoading,
     toolProfile,
     tools,
     rulesProfile,
     nodePath
   };
+}
+async function isIsolatedAcpPluginDir(pluginDir, env = process.env) {
+  const resolved = path3.resolve(pluginDir);
+  if (/[/\\]\.t3[/\\]userdata[/\\]providers[/\\]antigravity[/\\][^/\\]+[/\\]config[/\\]plugins[/\\]agy-fast$/i.test(
+    resolved
+  )) {
+    return true;
+  }
+  const pluginsParent = path3.dirname(resolved);
+  const configParent = path3.dirname(pluginsParent);
+  if (path3.basename(resolved).toLowerCase() !== "agy-fast" || path3.basename(pluginsParent).toLowerCase() !== "plugins" || path3.basename(configParent).toLowerCase() !== "config") {
+    return false;
+  }
+  const profileRoot = path3.dirname(configParent);
+  const defaultGeminiRoot = path3.join(getHomeDir(env), ".gemini");
+  if (canonicalizePathForStateKey(profileRoot) === canonicalizePathForStateKey(defaultGeminiRoot)) {
+    return false;
+  }
+  try {
+    return (await fs2.stat(path3.join(profileRoot, "antigravity-acp"))).isDirectory();
+  } catch {
+    return false;
+  }
 }
 async function readInstalledVersion(pluginDir) {
   const manifest = await readJsonFile(
@@ -2476,9 +2501,10 @@ async function runPluginUpdate(opts) {
         env,
         existingCommand
       });
+      const effectivePluginToolLoading = !settings.hasExplicitToolLoading && await isIsolatedAcpPluginDir(pluginDir, env) ? "lazy" : settings.toolLoading;
       await applyToolLoadingToMcpConfig(
         stagingDir,
-        settings.toolLoading,
+        effectivePluginToolLoading,
         settings.toolProfile,
         resolvedNode.command,
         settings.tools
