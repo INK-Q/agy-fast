@@ -20,6 +20,8 @@ import {
   getCachedWorkspaceFileIndex,
   getOrBuildWorkspaceFileIndex,
   getWorkspaceCacheStats,
+  FILE_INDEX_CACHE_TTL_MS,
+  getFreshWorkspaceFileIndex,
   getWorkspaceFileIndexGeneration,
   invalidateCachedOutline,
   invalidateWorkspaceFileIndexForPath,
@@ -282,6 +284,146 @@ describe("workspace-cache", () => {
       });
       assert.equal(extractCalls, 0);
       assert.match(cachedRes.text, /\[function computeDelta L1-L4\]/);
+    });
+  });
+
+  it("retains file index across 45s TTL and invalidates via O(1) root, .git/index, or ignore-file changes", async () => {
+    clearWorkspaceCaches();
+    assert.equal(FILE_INDEX_CACHE_TTL_MS, 45_000);
+
+    await withTempDir(async (dir) => {
+      await fs.mkdir(path.join(dir, "src"), { recursive: true });
+      await fs.writeFile(path.join(dir, "root.ts"), "export const r = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, "src/existing.ts"), "export const e = 1;\n", "utf8");
+
+      // 1. Default TTL is 45_000: retained at 15_000ms, expired past 45_000ms, and honors explicit ttlMs overrides
+      const now = Date.now();
+      storeWorkspaceFileIndex({
+        rootDir: dir,
+        includeHidden: false,
+        files: ["root.ts"],
+        truncated: false,
+        timedOut: false,
+        dirsTruncated: false,
+        createdAtMs: now - 15_000,
+      });
+      assert.notEqual(getCachedWorkspaceFileIndex(dir, false, now), null);
+
+      storeWorkspaceFileIndex({
+        rootDir: dir,
+        includeHidden: false,
+        files: ["root.ts"],
+        truncated: false,
+        timedOut: false,
+        dirsTruncated: false,
+        createdAtMs: now - 46_000,
+      });
+      assert.equal(getCachedWorkspaceFileIndex(dir, false, now), null);
+
+      storeWorkspaceFileIndex({
+        rootDir: dir,
+        includeHidden: false,
+        files: ["root.ts"],
+        truncated: false,
+        timedOut: false,
+        dirsTruncated: false,
+        createdAtMs: now - 2_000,
+      });
+      assert.equal(getCachedWorkspaceFileIndex(dir, false, now, 1_000), null);
+
+      // 2. External file creation in rootDir invalidates cached index immediately (O(1) 5-target check)
+      clearWorkspaceCaches();
+      const initial = await getOrBuildWorkspaceFileIndex(dir);
+      assert.equal(initial.dirFingerprints?.length, 5);
+      assert.ok((await getFreshWorkspaceFileIndex(dir)) !== null);
+
+      await new Promise((r) => setTimeout(r, 25));
+      await fs.writeFile(path.join(dir, "external-root.ts"), "export const er = 1;\n", "utf8");
+      assert.equal(await getFreshWorkspaceFileIndex(dir), null);
+      const afterRootCreate = await getOrBuildWorkspaceFileIndex(dir);
+      assert.ok(afterRootCreate.files.includes("external-root.ts"));
+
+      // 3. External .git/index creation & modification (simulating `git add` in a nested subdir) invalidates immediately
+      await new Promise((r) => setTimeout(r, 25));
+      await fs.mkdir(path.join(dir, ".git"), { recursive: true });
+      await fs.writeFile(path.join(dir, "src/staged-sub.ts"), "export const ss = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, ".git/index"), "DIRC-v1", "utf8");
+      assert.equal(await getFreshWorkspaceFileIndex(dir), null);
+      const afterGitIndexCreate = await getOrBuildWorkspaceFileIndex(dir);
+      assert.ok(afterGitIndexCreate.files.includes("src/staged-sub.ts"));
+      assert.ok((await getFreshWorkspaceFileIndex(dir)) !== null);
+
+      await new Promise((r) => setTimeout(r, 25));
+      await fs.writeFile(path.join(dir, "src/staged-sub-2.ts"), "export const ss2 = 2;\n", "utf8");
+      await fs.writeFile(path.join(dir, ".git/index"), "DIRC-v2-updated", "utf8");
+      assert.equal(await getFreshWorkspaceFileIndex(dir), null);
+      const afterGitIndexUpdate = await getOrBuildWorkspaceFileIndex(dir);
+      assert.ok(afterGitIndexUpdate.files.includes("src/staged-sub-2.ts"));
+
+      // 4. External .gitignore creation and modification invalidate cached index immediately
+      await new Promise((r) => setTimeout(r, 25));
+      await fs.writeFile(path.join(dir, ".gitignore"), "*.log\n", "utf8");
+      assert.equal(await getFreshWorkspaceFileIndex(dir), null);
+
+      const withGitignore = await getOrBuildWorkspaceFileIndex(dir, { respectGitignore: true });
+      assert.ok((await getFreshWorkspaceFileIndex(dir, false, FILE_INDEX_CACHE_TTL_MS, true)) !== null);
+      assert.ok(withGitignore.files.includes("src/staged-sub.ts"));
+
+      await new Promise((r) => setTimeout(r, 25));
+      await fs.writeFile(path.join(dir, ".gitignore"), "*.log\nsrc/staged-sub.ts\n", "utf8");
+      assert.equal(
+        await getFreshWorkspaceFileIndex(dir, false, FILE_INDEX_CACHE_TTL_MS, true),
+        null,
+      );
+      const afterGitignoreEdit = await getOrBuildWorkspaceFileIndex(dir, { respectGitignore: true });
+      assert.ok(!afterGitignoreEdit.files.includes("src/staged-sub.ts"));
+    });
+  });
+
+  it("reuses fresh cached index in batch_search fuzzy queries and detects external root additions", async () => {
+    clearWorkspaceCaches();
+    await withTempDir(async (dir) => {
+      await fs.mkdir(path.join(dir, "src"), { recursive: true });
+      await fs.writeFile(path.join(dir, "src/alpha-widget.ts"), "export const a = 1;\n", "utf8");
+
+      const first = await runBatchSearch({
+        cwd: dir,
+        queries: [{ type: "fuzzy", pattern: "alpha" }],
+      });
+      assert.equal(first.isError, false);
+      assert.match(first.text, /src\/alpha-widget\.ts/);
+
+      const cached = await getFreshWorkspaceFileIndex(dir, false, FILE_INDEX_CACHE_TTL_MS, true);
+      assert.ok(cached !== null);
+      assert.equal(cached.dirFingerprints?.length, 5);
+
+      // Inject an identifiable entry into the cached index to verify reuse without re-walking
+      storeWorkspaceFileIndex({
+        ...cached,
+        files: [...cached.files, "src/cached-sentinel-marker.ts"],
+      });
+
+      const reused = await runBatchSearch({
+        cwd: dir,
+        queries: [{ type: "fuzzy", pattern: "sentinel" }],
+      });
+      assert.equal(reused.isError, false);
+      assert.match(reused.text, /src\/cached-sentinel-marker\.ts/);
+
+      // External root file creation invalidates the cached index and picks up the real new file
+      await new Promise((r) => setTimeout(r, 25));
+      await fs.writeFile(path.join(dir, "beta-widget.ts"), "export const b = 2;\n", "utf8");
+
+      const afterExternal = await runBatchSearch({
+        cwd: dir,
+        queries: [{ type: "fuzzy", pattern: "beta" }],
+      });
+      assert.equal(afterExternal.isError, false);
+      assert.match(afterExternal.text, /beta-widget\.ts/);
+      assert.doesNotMatch(
+        (await runBatchSearch({ cwd: dir, queries: [{ type: "fuzzy", pattern: "sentinel" }] })).text,
+        /cached-sentinel-marker/,
+      );
     });
   });
 });

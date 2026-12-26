@@ -40,6 +40,9 @@ import {
 import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
 import { reserveSpill } from "../utils/spill.js";
 import {
+  captureWorkspaceDirFingerprints,
+  FILE_INDEX_CACHE_TTL_MS,
+  getFreshWorkspaceFileIndex,
   getWorkspaceFileIndexGeneration,
   storeWorkspaceFileIndex,
 } from "../utils/workspace-cache.js";
@@ -2246,22 +2249,39 @@ async function runFuzzyQuery(
     rawGlob && !globNegated
       ? (dirName: string) => globTargetsDir(rawGlob, dirName)
       : undefined;
+  const canUseWorkspaceIndex =
+    !isFileTarget &&
+    searchRoot === baseCwd &&
+    !query.fileType &&
+    !query.glob &&
+    !unignoreGitignoreDir;
+  const cachedIndex = canUseWorkspaceIndex
+    ? await getFreshWorkspaceFileIndex(
+        searchRoot,
+        includeHidden,
+        FILE_INDEX_CACHE_TTL_MS,
+        true,
+      )
+    : null;
   const walked = isFileTarget
     ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false }
-    : await walkFiles(searchRoot, {
-        maxFiles: 8000,
-        includeHidden,
-        fileFilter: matchesCandidate,
-        fileFilterOverridesIgnore: Boolean(rawGlob && !globNegated),
-        timeoutMs: walkRemainingMs,
-        maxDirs: budget.walkMaxDirs,
-        dirCache: budget.dirCache,
-        respectGitignore: true,
-        ignoreCache: budget.ignoreCache,
-        ignoreBoundaryRoot: baseCwd,
-        unignoreGitignoreDir,
-      });
+    : cachedIndex
+      ? { files: cachedIndex.files, truncated: false, timedOut: false, dirsTruncated: false }
+      : await walkFiles(searchRoot, {
+          maxFiles: 8000,
+          includeHidden,
+          fileFilter: matchesCandidate,
+          fileFilterOverridesIgnore: Boolean(rawGlob && !globNegated),
+          timeoutMs: walkRemainingMs,
+          maxDirs: budget.walkMaxDirs,
+          dirCache: budget.dirCache,
+          respectGitignore: true,
+          ignoreCache: budget.ignoreCache,
+          ignoreBoundaryRoot: baseCwd,
+          unignoreGitignoreDir,
+        });
   if (
+    !cachedIndex &&
     !isFileTarget &&
     !query.fileType &&
     !query.glob &&
@@ -2269,7 +2289,10 @@ async function runFuzzyQuery(
     !walked.timedOut &&
     !walked.dirsTruncated
   ) {
-    const realRootDir = await fs.realpath(searchRoot).catch(() => searchRoot);
+    const [realRootDir, dirFingerprints] = await Promise.all([
+      fs.realpath(searchRoot).catch(() => searchRoot),
+      captureWorkspaceDirFingerprints(searchRoot),
+    ]);
     storeWorkspaceFileIndex(
       {
         rootDir: searchRoot,
@@ -2280,6 +2303,7 @@ async function runFuzzyQuery(
         truncated: false,
         timedOut: false,
         dirsTruncated: false,
+        dirFingerprints,
         createdAtMs: Date.now(),
       },
       indexGen,

@@ -5,7 +5,7 @@ import { walkFiles, type TextFileEncoding } from "./fs-utils.js";
 
 export const OUTLINE_CACHE_MAX_ENTRIES = 256;
 export const FILE_INDEX_CACHE_MAX_WORKSPACES = 4;
-export const FILE_INDEX_CACHE_TTL_MS = 5_000;
+export const FILE_INDEX_CACHE_TTL_MS = 45_000;
 export const FILE_INDEX_MAX_FILES = 15_000;
 export const FILE_INDEX_MAX_DIRS = 2_000;
 
@@ -20,6 +20,13 @@ export interface CachedOutlineEntry {
   symbols: SymbolEntry[];
 }
 
+export interface DirFingerprint {
+  relPath: string;
+  mtimeMs: number;
+  size?: number;
+  exists: boolean;
+}
+
 export interface CachedFileIndex {
   rootDir: string;
   realRootDir?: string;
@@ -29,6 +36,7 @@ export interface CachedFileIndex {
   truncated: boolean;
   timedOut: boolean;
   dirsTruncated: boolean;
+  dirFingerprints?: DirFingerprint[];
   createdAtMs: number;
 }
 
@@ -200,6 +208,76 @@ export function invalidateCachesAfterWrite(
   }
 }
 
+const FINGERPRINT_TARGETS: ReadonlyArray<{ relPath: string; isFile: boolean }> = [
+  { relPath: "", isFile: false },
+  { relPath: ".git/index", isFile: true },
+  { relPath: ".gitignore", isFile: true },
+  { relPath: ".ignore", isFile: true },
+  { relPath: ".rgignore", isFile: true },
+];
+
+/**
+ * Captures O(1) `mtimeMs` (and `size` for file targets) fingerprints for
+ * `rootDir`, `.git/index`, and root ignore files (`.gitignore`, `.ignore`, `.rgignore`).
+ */
+export async function captureWorkspaceDirFingerprints(
+  rootDir: string,
+): Promise<DirFingerprint[]> {
+  return Promise.all(
+    FINGERPRINT_TARGETS.map(async (target): Promise<DirFingerprint> => {
+      const absPath = target.relPath === "" ? rootDir : path.join(rootDir, target.relPath);
+      try {
+        const st = await fs.stat(absPath);
+        return target.isFile
+          ? { relPath: target.relPath, mtimeMs: st.mtimeMs, size: st.size, exists: true }
+          : { relPath: target.relPath, mtimeMs: st.mtimeMs, exists: true };
+      } catch {
+        return { relPath: target.relPath, mtimeMs: 0, exists: false };
+      }
+    }),
+  );
+}
+
+/**
+ * Validates that a cached workspace file index's recorded O(1) root, `.git/index`,
+ * and ignore-file fingerprints still match the live filesystem.
+ */
+export async function isCachedFileIndexFresh(
+  entry: CachedFileIndex,
+): Promise<boolean> {
+  const fps = entry.dirFingerprints;
+  if (!fps || fps.length === 0) {
+    try {
+      const st = await fs.stat(entry.rootDir);
+      return st.isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
+  const results = await Promise.all(
+    fps.map(async (fp) => {
+      const targetPath =
+        fp.relPath === "" ? entry.rootDir : path.join(entry.rootDir, fp.relPath);
+      try {
+        const st = await fs.stat(targetPath);
+        if (!fp.exists) return false;
+        if (fp.relPath === "" && !st.isDirectory()) return false;
+        if (st.mtimeMs !== fp.mtimeMs) return false;
+        if (fp.size !== undefined && st.size !== fp.size) return false;
+        return true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (!fp.exists && (code === "ENOENT" || code === "ENOTDIR")) {
+          return true;
+        }
+        return false;
+      }
+    }),
+  );
+  return results.every(Boolean);
+}
+
 export function getCachedWorkspaceFileIndex(
   rootDir: string,
   includeHidden = false,
@@ -218,6 +296,38 @@ export function getCachedWorkspaceFileIndex(
   fileIndexCache.delete(key);
   fileIndexCache.set(key, entry);
   return entry;
+}
+
+/**
+ * Looks up a cached workspace file index within TTL and validates its live
+ * directory/ignore-file fingerprints, evicting and returning `null` if stale.
+ */
+export async function getFreshWorkspaceFileIndex(
+  rootDir: string,
+  includeHidden = false,
+  ttlMs = FILE_INDEX_CACHE_TTL_MS,
+  respectGitignore = false,
+): Promise<CachedFileIndex | null> {
+  const entry = getCachedWorkspaceFileIndex(
+    rootDir,
+    includeHidden,
+    Date.now(),
+    ttlMs,
+    respectGitignore,
+  );
+  if (!entry) return null;
+  if (await isCachedFileIndexFresh(entry)) {
+    return entry;
+  }
+  const key = fileIndexKey(
+    entry.rootDir,
+    entry.includeHidden,
+    entry.respectGitignore ?? false,
+  );
+  if (fileIndexCache.get(key) === entry) {
+    fileIndexCache.delete(key);
+  }
+  return null;
 }
 
 export function storeWorkspaceFileIndex(
@@ -266,10 +376,9 @@ export async function getOrBuildWorkspaceFileIndex(
   const includeHidden = options.includeHidden ?? false;
   const respectGitignore = options.respectGitignore ?? false;
   const ttlMs = options.ttlMs ?? FILE_INDEX_CACHE_TTL_MS;
-  const cached = getCachedWorkspaceFileIndex(
+  const cached = await getFreshWorkspaceFileIndex(
     resolvedRoot,
     includeHidden,
-    Date.now(),
     ttlMs,
     respectGitignore,
   );
@@ -310,15 +419,23 @@ export async function getOrBuildWorkspaceFileIndex(
         respectGitignore,
         timeoutMs,
       });
+      const truncated = walked.truncated;
+      const timedOut = Boolean(walked.timedOut);
+      const dirsTruncated = Boolean(walked.dirsTruncated);
+      const dirFingerprints =
+        !truncated && !timedOut && !dirsTruncated
+          ? await captureWorkspaceDirFingerprints(resolvedRoot)
+          : undefined;
       const index: CachedFileIndex = {
         rootDir: resolvedRoot,
         realRootDir,
         includeHidden,
         respectGitignore,
         files: walked.files,
-        truncated: walked.truncated,
-        timedOut: Boolean(walked.timedOut),
-        dirsTruncated: Boolean(walked.dirsTruncated),
+        truncated,
+        timedOut,
+        dirsTruncated,
+        dirFingerprints,
         createdAtMs: Date.now(),
       };
       storeWorkspaceFileIndex(index, startGen);
