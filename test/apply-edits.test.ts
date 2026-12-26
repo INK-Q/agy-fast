@@ -3942,11 +3942,19 @@ describe("apply_edits", () => {
     assert.match(trailRes.text, /auto-matched ws L1-2/);
     assert.equal(await fs.readFile(trailFile, "utf8"), "const a = 10;\nconst b = 2;\n");
 
-    // 6. Blank-line-only mismatch preserves existing context blank lines between unchanged lines
+    // 6. Blank-line-only mismatch preserves existing context blank lines strictly between unchanged lines
     const blankFile = path.join(wsDir, "blank.ts");
     await fs.writeFile(
       blankFile,
-      ["function demo() {", "  const a = 1;", "", "  const b = 2;", "", "  return a + b;", "}"].join("\n") + "\n",
+      [
+        "function demo() {",
+        "  const a = 1;",
+        "",
+        "  const a2 = 1;",
+        "  const b = 2;",
+        "  return a + a2 + b;",
+        "}",
+      ].join("\n") + "\n",
       "utf8",
     );
     const blankRes = await runApplyEdits({
@@ -3956,8 +3964,8 @@ describe("apply_edits", () => {
           path: "blank.ts",
           hunks: [
             {
-              target: "  const a = 1;\n  const b = 2;\n  return a + b;",
-              replacement: "  const a = 1;\n  const b = 20;\n  return a + b;",
+              target: "  const a = 1;\n  const a2 = 1;\n  const b = 2;\n  return a + a2 + b;",
+              replacement: "  const a = 1;\n  const a2 = 1;\n  const b = 20;\n  return a + a2 + b;",
             },
           ],
         },
@@ -3967,7 +3975,15 @@ describe("apply_edits", () => {
     assert.match(blankRes.text, /auto-matched blank-line L2-6/);
     assert.equal(
       await fs.readFile(blankFile, "utf8"),
-      ["function demo() {", "  const a = 1;", "", "  const b = 20;", "", "  return a + b;", "}"].join("\n") + "\n",
+      [
+        "function demo() {",
+        "  const a = 1;",
+        "",
+        "  const a2 = 1;",
+        "  const b = 20;",
+        "  return a + a2 + b;",
+        "}",
+      ].join("\n") + "\n",
     );
 
     // 7. Bounded range + small drift (<=50 lines) + whitespace normalization
@@ -4132,5 +4148,259 @@ describe("apply_edits", () => {
     assert.match(tipRes.text, /1\/2 other file valid — pass bestEffort: true/);
     // Verify atomic abort still left ok.ts untouched
     assert.equal(await fs.readFile(path.join(diagDir, "ok.ts"), "utf8"), "export const v = 1;\n");
+  });
+
+  it("hardens reindent, blank-line preservation, float bounds, surrogate slicing, EOF diff, and ASCII-only trim", async () => {
+    const hardDir = await fs.mkdtemp(path.join(tmpDir, "harden-"));
+
+    // 1a. P0: Declines auto-recovery when matchedFileLines or replLines contain multi-line string/heredoc/YAML block-scalar delimiters
+    const multilineCases: Array<{ name: string; file: string; target: string; replacement: string }> = [
+      {
+        name: "tpl.ts",
+        file: "    const s = `\n      hello\n    `;\n",
+        target: "  const s = `\n    hello\n  `;",
+        replacement: "  const s = `\n    world\n  `;",
+      },
+      {
+        name: "doc.py",
+        file: '    doc = """\n    hello\n    """\n',
+        target: '  doc = """\n  hello\n  """',
+        replacement: '  doc = """\n  world\n  """',
+      },
+      {
+        name: "heredoc.sh",
+        file: "    cat <<EOF\n    hello\n    EOF\n",
+        target: "  cat <<EOF\n  hello\n  EOF",
+        replacement: "  cat <<EOF\n  world\n  EOF",
+      },
+      {
+        name: "raw.rs",
+        file: '    let s = r#"\n    hello\n    "#;\n',
+        target: '  let s = r#"\n  hello\n  "#;',
+        replacement: '  let s = r#"\n  world\n  "#;',
+      },
+      {
+        name: "block.yaml",
+        file: "    description: |\n      hello\n",
+        target: "  description: |\n    hello",
+        replacement: "  description: |\n    world",
+      },
+    ];
+    for (const c of multilineCases) {
+      const p = path.join(hardDir, c.name);
+      await fs.writeFile(p, c.file, "utf8");
+      const res = await runApplyEdits({
+        cwd: hardDir,
+        edits: [{ path: c.name, hunks: [{ target: c.target, replacement: c.replacement }] }],
+      });
+      assert.equal(res.isError, true, `expected decline for ${c.name}`);
+      assert.equal(await fs.readFile(p, "utf8"), c.file);
+    }
+
+    // 1b. P0: Declines allTargetZero with multi-level replacement (distinctReplIndents.size > 1)
+    const zeroFile = path.join(hardDir, "zero.ts");
+    await fs.writeFile(zeroFile, "    const x = 1;\n    const y = 2;\n", "utf8");
+    const zeroRes = await runApplyEdits({
+      cwd: hardDir,
+      edits: [
+        {
+          path: "zero.ts",
+          hunks: [
+            {
+              target: "const x = 1;\nconst y = 2;",
+              replacement: "if (ok) {\n  const x = 10;\n  const y = 2;\n}",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(zeroRes.isError, true);
+    assert.equal(await fs.readFile(zeroFile, "utf8"), "    const x = 1;\n    const y = 2;\n");
+
+    // 1c. P0: Declines when ANY non-blank replacement line matching a target line already has lf rather than lt
+    const mixedLfFile = path.join(hardDir, "mixed-lf.ts");
+    await fs.writeFile(mixedLfFile, "    const a = 1;\n    const b = 2;\n", "utf8");
+    const mixedLfRes = await runApplyEdits({
+      cwd: hardDir,
+      edits: [
+        {
+          path: "mixed-lf.ts",
+          hunks: [
+            {
+              target: "  const a = 1;\n  const b = 2;",
+              replacement: "  const a = 10;\n    const b = 2;",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(mixedLfRes.isError, true);
+    assert.equal(await fs.readFile(mixedLfFile, "utf8"), "    const a = 1;\n    const b = 2;\n");
+
+    // 2a. P1: Never inserts spurious leading blank line before #! shebang
+    const shebangFile = path.join(hardDir, "run.sh");
+    await fs.writeFile(shebangFile, "#!/usr/bin/env bash\necho old\necho tail\n", "utf8");
+    const shebangRes = await runApplyEdits({
+      cwd: hardDir,
+      edits: [
+        {
+          path: "run.sh",
+          hunks: [
+            {
+              target: "\n#!/usr/bin/env bash\necho old\necho tail",
+              replacement: "\n#!/usr/bin/env bash\necho new\necho tail",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(shebangRes.isError, false);
+    assert.equal(
+      await fs.readFile(shebangFile, "utf8"),
+      "#!/usr/bin/env bash\necho new\necho tail\n",
+    );
+
+    // 2b. P1: Float and out-of-range startLine/endLine do not throw Invalid array length
+    const boundsFile = path.join(hardDir, "bounds.ts");
+    await fs.writeFile(boundsFile, "  const a = 1;\n  const b = 2;\n", "utf8");
+    const boundsRes = await runApplyEdits({
+      cwd: hardDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "bounds.ts",
+          hunks: [
+            {
+              startLine: 1.5,
+              endLine: 99.7,
+              target: "const missing = 999;",
+              replacement: "const replaced = 1;",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(boundsRes.isError, true);
+    assert.doesNotMatch(boundsRes.text, /Invalid array length/i);
+
+    // 3. P1: UTF-16 lone low-surrogate slicing in renderSnippetLine produces valid UTF-16 (no lone surrogates)
+    const emojiPrefix = "x" + "😀".repeat(90); // odd offset so diffCol - 40 lands on a low surrogate
+    const emojiFile = path.join(hardDir, "emoji.ts");
+    await fs.writeFile(
+      emojiFile,
+      `const a = 1;\n${emojiPrefix}_ACTUAL_END;\nconst b = 2;\n`,
+      "utf8",
+    );
+    const emojiRes = await runApplyEdits({
+      cwd: hardDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "emoji.ts",
+          hunks: [
+            {
+              target: `const a = 1;\n${emojiPrefix}_STALE_END;\nconst b = 2;`,
+              replacement: "const c = 3;",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(emojiRes.isError, true);
+    assert.match(emojiRes.text, /ACTUAL_END/);
+    // Verify no lone UTF-16 surrogate code units appear anywhere in the output
+    for (let i = 0; i < emojiRes.text.length; i++) {
+      const cu = emojiRes.text.charCodeAt(i);
+      if (cu >= 0xd800 && cu <= 0xdbff) {
+        const next = emojiRes.text.charCodeAt(i + 1);
+        assert.ok(next >= 0xdc00 && next <= 0xdfff, `lone high surrogate at index ${i}`);
+        i++;
+      } else {
+        assert.ok(!(cu >= 0xdc00 && cu <= 0xdfff), `lone low surrogate at index ${i}`);
+      }
+    }
+
+    // 4a. P2: findClosestRegionSnippet does not clobber an earlier diff with EOF
+    const eofFile = path.join(hardDir, "eof.ts");
+    await fs.writeFile(
+      eofFile,
+      [
+        "const l1 = 1;",
+        'const l2 = "actual_on_disk";',
+        "const l3 = 3;",
+        "const l4 = 4;",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const eofRes = await runApplyEdits({
+      cwd: hardDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "eof.ts",
+          hunks: [
+            {
+              target: [
+                "const l1 = 1;",
+                'const l2 = "stale_in_target";',
+                "const l3 = 3;",
+                "const l4 = 4;",
+                "const l5 = 5;",
+                "const l6 = 6;",
+              ].join("\n"),
+              replacement: "const l1 = 10;",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(eofRes.isError, true);
+    assert.match(eofRes.text, /2: const l2 = "actual_on_disk";/);
+
+    // 4b. P2: ASCII-only horizontal whitespace trim does NOT strip ideographic space (\u3000)
+    const u3000File = path.join(hardDir, "u3000.ts");
+    await fs.writeFile(u3000File, "const header = 0;\n\u3000const jp = 1;\n", "utf8");
+    const u3000Res = await runApplyEdits({
+      cwd: hardDir,
+      edits: [
+        {
+          path: "u3000.ts",
+          hunks: [
+            {
+              target: "const header = 0;\nconst jp = 1;",
+              replacement: "const header = 0;\nconst jp = 2;",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(u3000Res.isError, true);
+    assert.equal(
+      await fs.readFile(u3000File, "utf8"),
+      "const header = 0;\n\u3000const jp = 1;\n",
+    );
+
+    // 4c. P2: Preserves original file line (including Markdown <br> trailing spaces) on unchanged lines
+    const mdFile = path.join(hardDir, "doc.md");
+    await fs.writeFile(mdFile, "Line one  \nLine two  \nLine three\n", "utf8");
+    const mdRes = await runApplyEdits({
+      cwd: hardDir,
+      edits: [
+        {
+          path: "doc.md",
+          hunks: [
+            {
+              target: "Line one\nLine two\nLine three",
+              replacement: "Line one\nLine two updated\nLine three",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(mdRes.isError, false);
+    assert.equal(
+      await fs.readFile(mdFile, "utf8"),
+      "Line one  \nLine two updated\nLine three\n",
+    );
   });
 });

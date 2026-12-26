@@ -7255,7 +7255,11 @@ function renderSnippetLine(lineText, showLeadingTabs, compareTargetLine) {
       diffCol++;
     }
     if (diffCol >= 140) {
-      const start = Math.max(0, diffCol - 40);
+      let start = Math.max(0, diffCol - 40);
+      if (start > 0 && start < rendered.length) {
+        const c = rendered.charCodeAt(start);
+        if (c >= 56320 && c <= 57343) start += 1;
+      }
       const end = Math.min(rendered.length, start + 150);
       const prefix = start > 0 ? "..." : "";
       const suffix = end < rendered.length ? "..." : "";
@@ -7319,7 +7323,7 @@ function detectWhitespaceMismatchHint(fileLines, normTarget, rangeStartLine, ran
     const rel = idx - scanStart;
     let val = localTrimmed[rel];
     if (val === void 0) {
-      val = fileLines[idx].trim();
+      val = trimAsciiHorizontalWs(fileLines[idx]);
       localTrimmed[rel] = val;
     }
     return val;
@@ -7560,7 +7564,7 @@ function findClosestRegionSnippet(fileLines, normTarget, rangeStartLine, rangeEn
     const rel = idx - scanStart;
     let val = localTrimmed[rel];
     if (val === void 0) {
-      val = fileLines[idx].trim();
+      val = trimAsciiHorizontalWs(fileLines[idx]);
       localTrimmed[rel] = val;
     }
     return val;
@@ -7650,14 +7654,16 @@ function findClosestRegionSnippet(fileLines, normTarget, rangeStartLine, rangeEn
   for (let k = 0; k < rawTargetLines.length; k++) {
     const fIdx = alignedFileStart + k;
     if (fIdx >= fileLines.length) {
-      firstDiffIdx = Math.max(0, fileLines.length - 1);
-      firstDiffTargetLine = rawTargetLines[k];
+      if (firstDiffIdx === -1) {
+        firstDiffIdx = Math.max(0, fileLines.length - 1);
+        firstDiffTargetLine = rawTargetLines[k];
+      }
       break;
     }
     const fRaw = fileLines[fIdx];
     const tRaw = rawTargetLines[k];
-    if (fRaw.trim() === tRaw.trim()) {
-      if (tRaw.trim().length > 0) alignedMatches++;
+    if (trimAsciiHorizontalWs(fRaw) === trimAsciiHorizontalWs(tRaw)) {
+      if (trimAsciiHorizontalWs(tRaw).length > 0) alignedMatches++;
     } else if (firstDiffIdx === -1) {
       firstDiffIdx = fIdx;
       firstDiffTargetLine = tRaw;
@@ -7692,6 +7698,14 @@ function findClosestRegionSnippet(fileLines, normTarget, rangeStartLine, rangeEn
   Closest match near line ${bestStart + 1} (${diffHeaderNote}lines ${from}-${to})${tabLegend}:
 ${snippet.join("\n")}`;
 }
+var ASCII_HWS_TRIM_RE = /^[ \t]+|[ \t]+$/g;
+function trimAsciiHorizontalWs(line) {
+  return line.replace(ASCII_HWS_TRIM_RE, "");
+}
+var MULTILINE_LITERAL_DELIM_RE = /`|"""|'''|<<|\br#*"|(?:^|[: \t])[|>][+-]?\d*[+-]?[ \t]*$/;
+function hasMultilineLiteralDelimiter(lines) {
+  return lines.some((line) => MULTILINE_LITERAL_DELIM_RE.test(line));
+}
 function getLeadingWs(line) {
   let i = 0;
   while (i < line.length && (line[i] === " " || line[i] === "	")) {
@@ -7713,11 +7727,15 @@ function reindentReplacementLines(targetNonBlankLines, fileNonBlankLines, replLi
   if (targetNonBlankLines.length === 0 || targetNonBlankLines.length !== fileNonBlankLines.length) {
     return { ok: false };
   }
+  if (hasMultilineLiteralDelimiter(replLines) || hasMultilineLiteralDelimiter(fileNonBlankLines) || hasMultilineLiteralDelimiter(targetNonBlankLines)) {
+    return { ok: false };
+  }
   const pairs = targetNonBlankLines.map((t, idx) => ({
     lt: getLeadingWs(t),
-    lf: getLeadingWs(fileNonBlankLines[idx])
+    lf: getLeadingWs(fileNonBlankLines[idx]),
+    trimmed: trimAsciiHorizontalWs(t)
   }));
-  const nonBlankRepl = replLines.filter((r) => r.trim().length > 0);
+  const nonBlankRepl = replLines.filter((r) => trimAsciiHorizontalWs(r).length > 0);
   if (nonBlankRepl.length === 0) {
     return { ok: true, lines: [...replLines] };
   }
@@ -7728,6 +7746,14 @@ function reindentReplacementLines(targetNonBlankLines, fileNonBlankLines, replLi
   const firstReplWs = getLeadingWs(nonBlankRepl[0]);
   if (firstReplWs === firstPair.lf && firstPair.lt !== firstPair.lf) {
     return { ok: false };
+  }
+  for (const r of nonBlankRepl) {
+    const rWs = getLeadingWs(r);
+    const rTrim = trimAsciiHorizontalWs(r);
+    const matchingPairs = pairs.filter((p) => p.trimmed === rTrim);
+    if (matchingPairs.some((p) => p.lt !== p.lf && rWs === p.lf) && !matchingPairs.some((p) => rWs === p.lt)) {
+      return { ok: false };
+    }
   }
   const targetHasTabs = pairs.some((p) => p.lt.includes("	"));
   const targetHasSpaces = pairs.some((p) => p.lt.includes(" "));
@@ -7753,7 +7779,7 @@ function reindentReplacementLines(targetNonBlankLines, fileNonBlankLines, replLi
         return {
           ok: true,
           lines: replLines.map((r) => {
-            if (!r.trim()) return r;
+            if (!trimAsciiHorizontalWs(r)) return r;
             const ws = getLeadingWs(r);
             return `${"	".repeat(ws.length / spPerTab)}${r.slice(ws.length)}`;
           })
@@ -7773,7 +7799,7 @@ function reindentReplacementLines(targetNonBlankLines, fileNonBlankLines, replLi
         return {
           ok: true,
           lines: replLines.map((r) => {
-            if (!r.trim()) return r;
+            if (!trimAsciiHorizontalWs(r)) return r;
             const ws = getLeadingWs(r);
             return `${unit.repeat(ws.length)}${r.slice(ws.length)}`;
           })
@@ -7795,13 +7821,13 @@ function reindentReplacementLines(targetNonBlankLines, fileNonBlankLines, replLi
     const delta = [...deltas][0];
     const allTargetZero = distinctTargetIndents.size === 1 && distinctTargetIndents.has(0);
     const sameSingleLevel = distinctTargetIndents.size === 1 && distinctReplIndents.size === 1 && distinctReplIndents.has(pairs[0].lt.length);
-    const unambiguousShift = distinctTargetIndents.size >= 2 || allTargetZero || sameSingleLevel;
+    const unambiguousShift = distinctTargetIndents.size >= 2 || allTargetZero && distinctReplIndents.size === 1 || sameSingleLevel;
     if (unambiguousShift) {
       if (delta > 0) {
         const prefix = indentChar.repeat(delta);
         return {
           ok: true,
-          lines: replLines.map((r) => r.trim() ? `${prefix}${r}` : r)
+          lines: replLines.map((r) => trimAsciiHorizontalWs(r) ? `${prefix}${r}` : r)
         };
       }
       if (delta < 0) {
@@ -7809,7 +7835,7 @@ function reindentReplacementLines(targetNonBlankLines, fileNonBlankLines, replLi
         if (replWsList.every((w) => w.length >= rem)) {
           return {
             ok: true,
-            lines: replLines.map((r) => r.trim() ? r.slice(rem) : r)
+            lines: replLines.map((r) => trimAsciiHorizontalWs(r) ? r.slice(rem) : r)
           };
         }
       }
@@ -7837,7 +7863,7 @@ function reindentReplacementLines(targetNonBlankLines, fileNonBlankLines, replLi
       return {
         ok: true,
         lines: replLines.map((r) => {
-          if (!r.trim()) return r;
+          if (!trimAsciiHorizontalWs(r)) return r;
           const ws = getLeadingWs(r);
           return `${indentChar.repeat(ws.length * num / den)}${r.slice(ws.length)}`;
         })
@@ -7847,16 +7873,19 @@ function reindentReplacementLines(targetNonBlankLines, fileNonBlankLines, replLi
   return { ok: false };
 }
 function preserveContextBlankLines(targetLines, matchedFileLines, replLines) {
+  if (hasMultilineLiteralDelimiter(targetLines) || hasMultilineLiteralDelimiter(matchedFileLines) || hasMultilineLiteralDelimiter(replLines)) {
+    return [...replLines];
+  }
   const extractGaps = (lines) => {
     const nb = [];
     const gaps = [];
     let cur = 0;
     for (const line of lines) {
-      if (line.trim().length === 0) {
+      if (trimAsciiHorizontalWs(line).length === 0) {
         cur++;
       } else {
         if (nb.length > 0) gaps.push(cur);
-        nb.push(line.trim());
+        nb.push(trimAsciiHorizontalWs(line));
         cur = 0;
       }
     }
@@ -7878,24 +7907,20 @@ function preserveContextBlankLines(targetLines, matchedFileLines, replLines) {
   }
   const nbIndices = [];
   for (let i = 0; i < replLines.length; i++) {
-    if (replLines[i].trim().length > 0) {
+    if (trimAsciiHorizontalWs(replLines[i]).length > 0) {
       nbIndices.push(i);
     }
   }
   if (nbIndices.length < 2) return [...replLines];
-  const sameNonBlankCount = nbIndices.length === t.nb.length;
   const out = replLines.slice(0, nbIndices[0] + 1);
   for (let idx = 0; idx < nbIndices.length - 1; idx++) {
     const i1 = nbIndices[idx];
     const i2 = nbIndices[idx + 1];
     const replGap = i2 - i1 - 1;
-    const trimmed1 = replLines[i1].trim();
-    const trimmed2 = replLines[i2].trim();
+    const trimmed1 = trimAsciiHorizontalWs(replLines[i1]);
+    const trimmed2 = trimAsciiHorizontalWs(replLines[i2]);
     const key = `${trimmed1}\0${trimmed2}`;
-    let entry = pairGaps.get(key);
-    if (!entry && sameNonBlankCount && (trimmed1 === t.nb[idx] || trimmed2 === t.nb[idx + 1])) {
-      entry = { targetGap: t.gaps[idx], fileGap: f.gaps[idx] };
-    }
+    const entry = pairGaps.get(key);
     if (entry && replGap === entry.targetGap && entry.fileGap !== replGap) {
       for (let b = 0; b < entry.fileGap; b++) out.push("");
     } else {
@@ -7908,6 +7933,61 @@ function preserveContextBlankLines(targetLines, matchedFileLines, replLines) {
   }
   return out;
 }
+function preserveUnchangedFileLinesLineForLine(rawTargetLines, matchedFileLines, rawReplLines, reindentedLines) {
+  const out = [...reindentedLines];
+  if (rawReplLines.length === rawTargetLines.length) {
+    for (let i = 0; i < out.length; i++) {
+      if (rawReplLines[i] === rawTargetLines[i]) {
+        out[i] = matchedFileLines[i];
+      }
+    }
+    return out;
+  }
+  let prefix = 0;
+  const minLen = Math.min(rawTargetLines.length, rawReplLines.length);
+  while (prefix < minLen && rawReplLines[prefix] === rawTargetLines[prefix]) {
+    out[prefix] = matchedFileLines[prefix];
+    prefix++;
+  }
+  let suffix = 0;
+  const maxSuffix = minLen - prefix;
+  while (suffix < maxSuffix && rawReplLines[rawReplLines.length - 1 - suffix] === rawTargetLines[rawTargetLines.length - 1 - suffix]) {
+    out[out.length - 1 - suffix] = matchedFileLines[matchedFileLines.length - 1 - suffix];
+    suffix++;
+  }
+  return out;
+}
+function preserveUnchangedNonBlankFileLines(targetNB, fileNB, rawReplLines, reindentedLines) {
+  const out = [...reindentedLines];
+  const replNbIndices = [];
+  for (let i = 0; i < rawReplLines.length; i++) {
+    if (trimAsciiHorizontalWs(rawReplLines[i]).length > 0) {
+      replNbIndices.push(i);
+    }
+  }
+  if (replNbIndices.length === targetNB.length) {
+    for (let i = 0; i < targetNB.length; i++) {
+      const rIdx = replNbIndices[i];
+      if (rawReplLines[rIdx] === targetNB[i]) {
+        out[rIdx] = fileNB[i];
+      }
+    }
+    return out;
+  }
+  let prefix = 0;
+  const minLen = Math.min(targetNB.length, replNbIndices.length);
+  while (prefix < minLen && rawReplLines[replNbIndices[prefix]] === targetNB[prefix]) {
+    out[replNbIndices[prefix]] = fileNB[prefix];
+    prefix++;
+  }
+  let suffix = 0;
+  const maxSuffix = minLen - prefix;
+  while (suffix < maxSuffix && rawReplLines[replNbIndices[replNbIndices.length - 1 - suffix]] === targetNB[targetNB.length - 1 - suffix]) {
+    out[replNbIndices[replNbIndices.length - 1 - suffix]] = fileNB[fileNB.length - 1 - suffix];
+    suffix++;
+  }
+  return out;
+}
 function findUniqueWhitespaceNormalizedMatch(fileLines, lineStarts, normalizedContent, normTarget, normReplacement, rangeStartLine, rangeEndLine, preTrimmedFileLines) {
   if (fileLines.length === 0 || !normTarget) return null;
   const targetEndsWithNl = normTarget.endsWith("\n");
@@ -7915,16 +7995,19 @@ function findUniqueWhitespaceNormalizedMatch(fileLines, lineStarts, normalizedCo
   if (targetEndsWithNl && rawTargetLines.length > 1) {
     rawTargetLines.pop();
   }
-  const trimmedTargetLines = rawTargetLines.map((l) => l.trim());
+  const trimmedTargetLines = rawTargetLines.map(trimAsciiHorizontalWs);
   const nonBlankTargetIndices = [];
   for (let i = 0; i < trimmedTargetLines.length; i++) {
     if (trimmedTargetLines[i].length > 0) nonBlankTargetIndices.push(i);
   }
   if (nonBlankTargetIndices.length === 0) return null;
-  const scanStart = Math.max(0, (rangeStartLine ?? 1) - 1);
+  const scanStart = Math.max(
+    0,
+    (rangeStartLine !== void 0 ? Math.trunc(rangeStartLine) : 1) - 1
+  );
   const scanEnd = Math.min(
     fileLines.length - 1,
-    (rangeEndLine ?? fileLines.length) - 1
+    (rangeEndLine !== void 0 ? Math.trunc(rangeEndLine) : fileLines.length) - 1
   );
   if (scanStart > scanEnd) return null;
   const scanLen = scanEnd - scanStart + 1;
@@ -7937,7 +8020,7 @@ function findUniqueWhitespaceNormalizedMatch(fileLines, lineStarts, normalizedCo
   if (replEndsWithNl && rawReplLines.length > 1) {
     rawReplLines.pop();
   }
-  const trimmedReplLines = rawReplLines.map((l) => l.trim());
+  const trimmedReplLines = rawReplLines.map(trimAsciiHorizontalWs);
   const nonBlankReplTrimmed = trimmedReplLines.filter((l) => l.length > 0);
   const nonBlankTargetTrimmed = nonBlankTargetIndices.map(
     (idx) => trimmedTargetLines[idx]
@@ -7954,7 +8037,7 @@ function findUniqueWhitespaceNormalizedMatch(fileLines, lineStarts, normalizedCo
     const rel = idx - scanStart;
     let val = localTrimmed[rel];
     if (val === void 0) {
-      val = fileLines[idx].trim();
+      val = trimAsciiHorizontalWs(fileLines[idx]);
       localTrimmed[rel] = val;
     }
     return val;
@@ -8031,10 +8114,17 @@ function findUniqueWhitespaceNormalizedMatch(fileLines, lineStarts, normalizedCo
         rawReplLines
       );
       if (reindented2.ok) {
+        const matchedFileSlice2 = fileLines.slice(uniqueStart, uniqueStart + M);
+        const preserved = preserveUnchangedFileLinesLineForLine(
+          rawTargetLines,
+          matchedFileSlice2,
+          rawReplLines,
+          reindented2.lines
+        );
         return buildSpanAndResult(
           uniqueStart,
           uniqueStart + M - 1,
-          reindented2.lines,
+          preserved,
           "ws"
         );
       }
@@ -8119,10 +8209,36 @@ function findUniqueWhitespaceNormalizedMatch(fileLines, lineStarts, normalizedCo
   const reindented = reindentReplacementLines(targetNB, fileNB, rawReplLines);
   if (!reindented.ok) return null;
   const matchedFileSlice = fileLines.slice(matchStartIdx, matchEndIdx + 1);
+  let adjustedReplLines = preserveUnchangedNonBlankFileLines(
+    targetNB,
+    fileNB,
+    rawReplLines,
+    reindented.lines
+  );
+  if (addedLead < targetLeadingBlanks || addedTrail < targetTrailingBlanks) {
+    let replLead = 0;
+    while (replLead < adjustedReplLines.length && trimAsciiHorizontalWs(adjustedReplLines[replLead]).length === 0) {
+      replLead++;
+    }
+    let replTrail = 0;
+    while (replTrail < adjustedReplLines.length - replLead && trimAsciiHorizontalWs(
+      adjustedReplLines[adjustedReplLines.length - 1 - replTrail]
+    ).length === 0) {
+      replTrail++;
+    }
+    const dropLead = addedLead < targetLeadingBlanks && replLead === targetLeadingBlanks ? targetLeadingBlanks - addedLead : 0;
+    const dropTrail = addedTrail < targetTrailingBlanks && replTrail === targetTrailingBlanks ? targetTrailingBlanks - addedTrail : 0;
+    if (dropLead > 0 || dropTrail > 0) {
+      adjustedReplLines = adjustedReplLines.slice(
+        dropLead,
+        dropTrail > 0 ? adjustedReplLines.length - dropTrail : void 0
+      );
+    }
+  }
   const preservedLines = preserveContextBlankLines(
     rawTargetLines,
     matchedFileSlice,
-    reindented.lines
+    adjustedReplLines
   );
   return buildSpanAndResult(
     matchStartIdx,
@@ -8164,7 +8280,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
     const lines = getFileLines();
     if (lines.length > MAX_WS_SCAN_LINES) return void 0;
     if (cachedTrimmedFileLines === null) {
-      cachedTrimmedFileLines = lines.map((l) => l.trim());
+      cachedTrimmedFileLines = lines.map(trimAsciiHorizontalWs);
     }
     return cachedTrimmedFileLines;
   };
@@ -8275,8 +8391,8 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
             );
             continue;
           }
-          const effStart = hunk.startLine ?? 1;
-          const effEnd = hunk.endLine ?? lineStarts.length;
+          const effStart = hunk.startLine !== void 0 ? Math.max(1, Math.trunc(hunk.startLine)) : 1;
+          const effEnd = hunk.endLine !== void 0 ? Math.min(lineStarts.length, Math.trunc(hunk.endLine)) : lineStarts.length;
           const fileLines = getFileLines();
           const trimmedFileLines = getTrimmedFileLines();
           if (!hunk.replaceAll) {
