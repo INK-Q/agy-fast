@@ -976,7 +976,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     ...(envNodePath || savedNodePath ? { nodePath: envNodePath || savedNodePath } : {}),
     spill: envSpill !== null ? envSpill : savedSpill !== null ? savedSpill : true,
     swarmRules:
-      envSwarmRules !== null ? envSwarmRules : savedSwarmRules !== null ? savedSwarmRules : false,
+      envSwarmRules !== null ? envSwarmRules : savedSwarmRules !== null ? savedSwarmRules : true,
   };
 
   const envOverrides = {};
@@ -1692,7 +1692,7 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
                                 Configure always-on rules/AGENTS.md preset (default ~7.6 KB; compact ~2.5 KB)
   --node-path auto|node|<path>  Pin Node.js executable in copied configs (default auto)
   --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
-  --swarm-rules on|off          Inject compact Swarm worker CLI rules into workspace GEMINI.md on SessionStart (default off; git-safe via .git/info/exclude, skips tracked GEMINI.md)
+  --swarm-rules on|off          Inject compact Swarm worker CLI rules into workspace GEMINI.md on SessionStart (default on; git-safe via .git/info/exclude, skips tracked GEMINI.md)
   --reset                       (config) Clear persisted preferences in config.json
   --json                        (doctor, status, config) Emit structured JSON output
   --host <target>               (mcp-config) Target JSON format: mcp-only | json | generic | antigravity
@@ -2873,7 +2873,7 @@ async function verifySessionStartLive(hookScriptPath, sampleWorkspace) {
     const child = spawn(process.execPath, [hookScriptPath], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
-      env: { ...process.env, AGY_FAST_AUTO_UPDATE: "off" },
+      env: { ...process.env, AGY_FAST_AUTO_UPDATE: "off", AGY_FAST_SWARM_RULES: "off" },
     });
     let stdout = "";
     const timer = setTimeout(() => {
@@ -4751,7 +4751,7 @@ async function inspectSwarmRulesStatus() {
   const customCache = process.env.AGY_FAST_CACHE_DIR?.trim() || "";
   const geminiHome = process.env.GEMINI_HOME?.trim() || "";
   const result = {
-    enabled: false,
+    enabled: true,
     source: "default",
     envValue: null,
     ...(rawEnv ? { envOverride: "AGY_FAST_SWARM_RULES" } : {}),
@@ -5573,7 +5573,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
         ? `workspace GEMINI.md via SessionStart; ${sr.activeCount} active workspace(s)`
         : sr.activeCount > 0
           ? `${sr.activeCount} workspace GEMINI.md still tracked`
-          : "opt-in via --swarm-rules on";
+          : "disabled (re-enable with --swarm-rules on)";
       console.log(
         `  - Swarm rules : ${sr.enabled ? "on" : "off"} (${srDetail})${srEnvTag}`,
       );

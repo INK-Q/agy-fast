@@ -978,7 +978,9 @@ function formatNestedRulesSummary(rulePaths: string[]): string | null {
     const aPrio = NESTED_RULE_FILE_PRIORITY.get(aBase) ?? 9;
     const bPrio = NESTED_RULE_FILE_PRIORITY.get(bBase) ?? 9;
     if (aPrio !== bPrio) return aPrio - bPrio;
-    return a.localeCompare(b);
+    // Use deterministic UTF-16 code-unit order so CJK/non-ASCII rule paths do not
+    // reshuffle across host locales (e.g. LANG=zh_CN.UTF-8 pinyin vs en_US.UTF-8).
+    return a < b ? -1 : a > b ? 1 : 0;
   });
 
   const prefix = "Rules: ";

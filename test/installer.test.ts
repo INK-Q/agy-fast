@@ -1999,7 +1999,7 @@ describe("installer", () => {
         toolProfile: "full",
         rulesProfile: "default",
         spill: true,
-        swarmRules: false,
+        swarmRules: true,
       });
       assert.deepEqual(setJson.envOverrides, {});
       assert.match(
@@ -2059,7 +2059,7 @@ describe("installer", () => {
         toolProfile: "full",
         rulesProfile: "default",
         spill: true,
-        swarmRules: false,
+        swarmRules: true,
       });
       assert.deepEqual(JSON.parse(await fs.readFile(statePath, "utf8")), {
         lastCheckAt: "2026-06-03T10:00:00Z",

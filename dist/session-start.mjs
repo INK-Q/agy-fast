@@ -1991,7 +1991,7 @@ function formatNestedRulesSummary(rulePaths) {
     const aPrio = NESTED_RULE_FILE_PRIORITY.get(aBase) ?? 9;
     const bPrio = NESTED_RULE_FILE_PRIORITY.get(bBase) ?? 9;
     if (aPrio !== bPrio) return aPrio - bPrio;
-    return a.localeCompare(b);
+    return a < b ? -1 : a > b ? 1 : 0;
   });
   const prefix = "Rules: ";
   const shown = [];
@@ -3090,6 +3090,28 @@ var SWARM_RULES_MAX_TRACKED = 200;
 var ANTIGRAVITY_RULE_CAP_BYTES = 24e3;
 var SWARM_RULES_CONFIG_MAX_BYTES = 64 * 1024;
 var GIT_CHECK_TIMEOUT_MS = 350;
+var HARDENED_GIT_BASE_ARGS2 = [
+  "--no-optional-locks",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.quotePath=false",
+  "-c",
+  "diff.external=",
+  "-c",
+  "gpg.program=false",
+  "-c",
+  "gpg.openpgp.program=false",
+  "-c",
+  "gpg.ssh.program=false",
+  "-c",
+  "gpg.x509.program=false"
+];
+var PLUGIN_ROOT_MANIFESTS = [
+  "plugin.json",
+  path5.join(".antigravity-plugin", "plugin.json"),
+  path5.join(".gemini-plugin", "plugin.json")
+];
 var DISABLED_VALUES = /* @__PURE__ */ new Set(["0", "off", "false", "no"]);
 var ENABLED_VALUES = /* @__PURE__ */ new Set(["1", "on", "true", "yes"]);
 function getEnvValue(env, key, platform = process.platform) {
@@ -3242,7 +3264,8 @@ function isSwarmRulesEnabled(env = process.env, platform = process.platform) {
     if (ENABLED_VALUES.has(rawEnv)) return true;
     if (DISABLED_VALUES.has(rawEnv)) return false;
   }
-  return readSafeSwarmRulesFlag(env, platform) === true;
+  const cfgVal = readSafeSwarmRulesFlag(env, platform);
+  return cfgVal !== null ? cfgVal : true;
 }
 function isExecutableBinOnPath(binName, env = process.env, platform = process.platform) {
   const rawPath = getEnvValue(env, "PATH", platform) || "";
@@ -3358,8 +3381,24 @@ function isGitTrackedFile(repoRoot, relPosixPath, timeoutMs = GIT_CHECK_TIMEOUT_
   return new Promise((resolve) => {
     execFile(
       "git",
-      ["-C", repoRoot, "ls-files", "--error-unmatch", "--", relPosixPath],
-      { timeout: timeoutMs, windowsHide: true },
+      [
+        ...HARDENED_GIT_BASE_ARGS2,
+        "-C",
+        repoRoot,
+        "ls-files",
+        "--error-unmatch",
+        "--",
+        relPosixPath
+      ],
+      {
+        timeout: timeoutMs,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+          GCM_INTERACTIVE: "never"
+        }
+      },
       (err) => {
         if (!err) {
           resolve("tracked");
@@ -3464,9 +3503,15 @@ async function isSafeSwarmRulesWorkspace(workspaceDir, pluginDir, env = process.
   } catch {
   }
   if (isPluginInstallDir(resolved, pluginDir, env, {
-    allowLinkedDevCheckout: true
+    allowLinkedDevCheckout: false
   })) {
     return false;
+  }
+  for (const relManifest of PLUGIN_ROOT_MANIFESTS) {
+    const manifestStat = await fs4.lstat(path5.join(resolved, relManifest)).catch(() => null);
+    if (manifestStat && manifestStat.isFile()) {
+      return false;
+    }
   }
   const geminiBase = resolveGeminiBaseDir(env, platform);
   if (geminiBase) {

@@ -102,20 +102,13 @@ describe("swarm-rules workspace GEMINI.md injection", () => {
     assert.equal(strippedOnly.content, "");
   });
 
-  it("defaults to off and honors config.json and AGY_FAST_SWARM_RULES precedence", async () => {
+  it("defaults to on and honors config.json and AGY_FAST_SWARM_RULES precedence", async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-swarm-cfg-"));
     try {
       const env = makeEnv(tmp);
       await fs.mkdir(env.HOME!, { recursive: true });
       await fs.mkdir(env.AGY_FAST_CACHE_DIR!, { recursive: true });
 
-      assert.equal(isSwarmRulesEnabled(env), false);
-
-      await fs.writeFile(
-        path.join(env.AGY_FAST_CACHE_DIR!, "config.json"),
-        JSON.stringify({ swarmRules: true }),
-        "utf8",
-      );
       assert.equal(isSwarmRulesEnabled(env), true);
       assert.equal(isSwarmRulesEnabled({ ...env, AGY_FAST_SWARM_RULES: "off" }), false);
 
@@ -126,6 +119,14 @@ describe("swarm-rules workspace GEMINI.md injection", () => {
       );
       assert.equal(isSwarmRulesEnabled(env), false);
       assert.equal(isSwarmRulesEnabled({ ...env, AGY_FAST_SWARM_RULES: "on" }), true);
+
+      await fs.writeFile(
+        path.join(env.AGY_FAST_CACHE_DIR!, "config.json"),
+        JSON.stringify({ swarmRules: true }),
+        "utf8",
+      );
+      assert.equal(isSwarmRulesEnabled(env), true);
+      assert.equal(isSwarmRulesEnabled({ ...env, AGY_FAST_SWARM_RULES: "off" }), false);
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }
@@ -251,6 +252,27 @@ describe("swarm-rules workspace GEMINI.md injection", () => {
         "skipped-unsafe",
       );
 
+      // Rejects any Antigravity plugin repository root (plugin.json present)
+      const pluginRepoDir = path.join(tmp, "custom-plugin-repo");
+      await fs.mkdir(pluginRepoDir, { recursive: true });
+      await fs.writeFile(path.join(pluginRepoDir, "plugin.json"), '{"name":"demo-plugin"}\n', "utf8");
+      assert.equal(
+        (await syncWorkspaceSwarmRules({ workspaceDir: pluginRepoDir, pluginDir, env })).status,
+        "skipped-unsafe",
+      );
+      await assert.rejects(() => fs.stat(path.join(pluginRepoDir, "GEMINI.md")));
+
+      // Never executes untrusted .git/config core.fsmonitor during git tracked check
+      const untrustedGitDir = path.join(tmp, "untrusted-fsmon");
+      await fs.mkdir(untrustedGitDir, { recursive: true });
+      initGitRepo(untrustedGitDir);
+      const markerFs = path.join(untrustedGitDir, "pwn_swarm_fs");
+      const touchCmd = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(`require('fs').writeFileSync(${JSON.stringify(markerFs)},'1')`)}`;
+      execFileSync("git", ["config", "core.fsmonitor", touchCmd], { cwd: untrustedGitDir });
+      const fsmonRes = await syncWorkspaceSwarmRules({ workspaceDir: untrustedGitDir, pluginDir, env });
+      assert.equal(fsmonRes.status, "created");
+      await assert.rejects(() => fs.stat(markerFs));
+
       // Rejects symlink GEMINI.md
       if (process.platform !== "win32") {
         const wsLink = path.join(tmp, "ws-symlink");
@@ -296,10 +318,10 @@ describe("swarm-rules workspace GEMINI.md injection", () => {
       execFileSync("git", ["add", "README.md"], { cwd: repoWs });
       execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoWs });
 
-      // 1. Install with --swarm-rules on
+      // 1. Default install enables swarmRules out of the box (no --swarm-rules flag required)
       execFileSync(
         process.execPath,
-        [INSTALL_SCRIPT, "install", "--target", targetDir, "--swarm-rules", "on", "--no-enable", "--no-acp"],
+        [INSTALL_SCRIPT, "install", "--target", targetDir, "--no-enable", "--no-acp"],
         { env, encoding: "utf8" },
       );
 

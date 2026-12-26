@@ -20,6 +20,28 @@ export const SWARM_RULES_MAX_TRACKED = 200;
 export const ANTIGRAVITY_RULE_CAP_BYTES = 24_000;
 const SWARM_RULES_CONFIG_MAX_BYTES = 64 * 1024;
 const GIT_CHECK_TIMEOUT_MS = 350;
+const HARDENED_GIT_BASE_ARGS = [
+  "--no-optional-locks",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.quotePath=false",
+  "-c",
+  "diff.external=",
+  "-c",
+  "gpg.program=false",
+  "-c",
+  "gpg.openpgp.program=false",
+  "-c",
+  "gpg.ssh.program=false",
+  "-c",
+  "gpg.x509.program=false",
+];
+const PLUGIN_ROOT_MANIFESTS = [
+  "plugin.json",
+  path.join(".antigravity-plugin", "plugin.json"),
+  path.join(".gemini-plugin", "plugin.json"),
+];
 
 const DISABLED_VALUES = new Set(["0", "off", "false", "no"]);
 const ENABLED_VALUES = new Set(["1", "on", "true", "yes"]);
@@ -266,7 +288,8 @@ export function isSwarmRulesEnabled(
     if (ENABLED_VALUES.has(rawEnv)) return true;
     if (DISABLED_VALUES.has(rawEnv)) return false;
   }
-  return readSafeSwarmRulesFlag(env, platform) === true;
+  const cfgVal = readSafeSwarmRulesFlag(env, platform);
+  return cfgVal !== null ? cfgVal : true;
 }
 
 function isExecutableBinOnPath(
@@ -458,8 +481,24 @@ function isGitTrackedFile(
   return new Promise((resolve) => {
     execFile(
       "git",
-      ["-C", repoRoot, "ls-files", "--error-unmatch", "--", relPosixPath],
-      { timeout: timeoutMs, windowsHide: true },
+      [
+        ...HARDENED_GIT_BASE_ARGS,
+        "-C",
+        repoRoot,
+        "ls-files",
+        "--error-unmatch",
+        "--",
+        relPosixPath,
+      ],
+      {
+        timeout: timeoutMs,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+          GCM_INTERACTIVE: "never",
+        },
+      },
       (err) => {
         if (!err) {
           resolve("tracked");
@@ -640,10 +679,19 @@ async function isSafeSwarmRulesWorkspace(
 
   if (
     isPluginInstallDir(resolved, pluginDir, env, {
-      allowLinkedDevCheckout: true,
+      allowLinkedDevCheckout: false,
     })
   ) {
     return false;
+  }
+
+  // Skip Antigravity plugin repository roots: plugins load rules only from rules/
+  // and root GEMINI.md triggers strict `agy plugin validate --strict` warnings.
+  for (const relManifest of PLUGIN_ROOT_MANIFESTS) {
+    const manifestStat = await fs.lstat(path.join(resolved, relManifest)).catch(() => null);
+    if (manifestStat && manifestStat.isFile()) {
+      return false;
+    }
   }
 
   const geminiBase = resolveGeminiBaseDir(env, platform);

@@ -187,7 +187,7 @@ node scripts/install.mjs install --project /path/to/your-repo
 | :--- | :--- | :--- |
 | **原生插件清单** | [`plugin.json`](plugin.json) | 符合官方规范的元数据，通过 `agy plugin validate --strict` 零警告校验 |
 | **本地常驻 MCP 服务** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | 常驻本地进程，在 `agy-fast_fast` 下以急加载（`"eager": true`）暴露 5 个强类型合并工具 |
-| **会话启动快照钩子** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | 仅在 `SessionStart` 运行一次（`~35–50 ms`，内置 `250 ms` 扫描熔断与系统/用户目录黑名单），注入 `≤1.5 KB` 项目/Git/目录快照 |
+| **会话启动快照与 Swarm 钩子** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | 仅在 `SessionStart` 运行一次（`~35–50 ms`，内置 `250 ms` 扫描熔断与系统/用户目录黑名单），注入 `≤1.5 KB` 项目/Git/目录快照，并默认向工作区 `GEMINI.md` 注入 Git 零污染的 Swarm Worker CLI 规则（可用 `--swarm-rules off` 关闭） |
 | **工具路由与卫生规则** | [`rules/AGENTS.md`](rules/AGENTS.md) | 约 `6.3 KB` 精简路由规则，内联参数签名（支持自定义 `rules/AGENTS.local.md`，需带 `trigger: always_on` frontmatter，更新与重装自动保留） |
 | **后台更新检查器** | [`dist/updater.mjs`](dist/updater.mjs) | 4 小时分离式后台检查（**默认仅 `notify` 提醒**，按需显式开启 `auto` 并先执行暂存 MCP 冒烟校验再原子替换） |
 | **离线基准测试工具** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | 本地解析 `transcript.jsonl` 并输出单次指标或前后 A/B 对比 |
@@ -322,6 +322,29 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 </details>
 
+## Swarm Worker CLI 自动加速（Beta，默认开启）
+
+Antigravity 拉起 `/swarm` Worker 时会剥离所有**插件组件**（插件规则 `plugins/*/rules/`、MCP 服务、Hook 与插件 Skill），但会正常加载**工作区 `GEMINI.md`** 到每个 Worker 的 `<user_rules>`。如果不向工作区注入 CLI 路由，Swarm Worker 即使在已装 `agy-fast` 的机器上也会回退成低效的串行 `rg`/`grep`/`edit_file`。
+
+为此，`agy-fast` **默认开启工作区 Swarm 规则自动注入（`--swarm-rules on`）**，无需额外配置即可让 Swarm Worker 自动享受到批量加速：
+
+- **开箱即用（`SessionStart` 自动注入）**：主会话启动时，`dist/session-start.mjs` 自动向当前工作区根目录的 `GEMINI.md` 写入一段紧凑（~926 B）的 `<!-- agy-fast:swarm-cli:start -->` 标记块。随后该工作区下拉起的每个 Swarm Worker 都会自动继承 `agy-fast-mcp --cli`（安装 `--bin-shim` 时）或自动回退为 `node "<plugin>/dist/mcp-server.mjs" --cli`。
+- **Git 零污染防护**：
+  - 在没有 `GEMINI.md` 的 Git 仓库中，会先向 `<gitCommonDir>/info/exclude` 写入受管块 `/GEMINI.md` 再创建文件——`git status` 保持 100% 干净，`git add -A` 绝不会误提交；
+  - 若工作区 `GEMINI.md` **已被 Git 跟踪**，自动跳过绝不弄脏工作树；
+  - 自动跳过 `$HOME`、文件系统根目录、插件安装目录、`~/.gemini`、符号链接、二进制/UTF-16 文件，以及会超过 Antigravity 24,000 B 规则上限的文件。
+- **随时关闭并自动清理**：执行 `config --swarm-rules off`（或设 `AGY_FAST_SWARM_RULES=off`）或 `uninstall` 时，会自动从全部已登记工作区剥离标记块（仅当文件由 `agy-fast` 创建且无用户补充内容时才删除 `GEMINI.md`，有用户内容时完整保留）并清理 `.git/info/exclude` 受管条目。
+
+```bash
+# 可选：在 PATH 中暴露短命令 agy-fast-mcp，让 Swarm CLI 调用更简洁
+node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs install --bin-shim
+
+# 如需关闭并自动清理已注入的工作区 GEMINI.md 块
+node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules off
+```
+
+> **提示**：对于使用 `workspace: "branch"`（独立 `git clone`）的 Worker，`.git/info/exclude` 忽略的未跟踪文件不会被 clone 过去，这类 Worker 仍由 `rules/AGENTS.md` 中的 Coordinator brief 引导（或 `agy-fast swarm-brief`）自动兜底。
+
 ## 日常维护与更新
 
 ### 常用维护命令
@@ -334,7 +357,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | **交互式更新 / 跳过指定版本** *（`[y]es/[n]o/[s]kip`，传 `none` 清除）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --prompt` *（或 `update --skip-version <ver\|none>`）* |
 | **开启 / 配置自动更新** *（`auto` \| `notify` [默认] \| `off`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update auto` *（或 `--auto-update notify --interval 24`）* |
 | **切换加载模式 / 编辑格式 / 精简规则** *（`--tool-loading eager\|lazy`、`--edits-format auto\|array\|string`、`--rules-profile default\|compact`，自动更新保留）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --rules-profile compact` *（或 `--tool-loading lazy` / `--edits-format array`）* |
-| **自动向工作区 `GEMINI.md` 注入 Swarm CLI 规则** *（默认关闭，主会话 `SessionStart` 注入；Git 仓库经 `.git/info/exclude` 零污染，跳过已跟踪 `GEMINI.md`，关闭/卸载自动清理）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules on` *（建议配合 `install --bin-shim` 将 `agy-fast-mcp` 加入 `PATH`）* |
+| **开关工作区 `GEMINI.md` Swarm CLI 自动注入** *（**默认开启**，主会话 `SessionStart` 注入；Git 仓库经 `.git/info/exclude` 零污染，跳过已跟踪 `GEMINI.md`，关闭/卸载自动清理）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --swarm-rules off` *（建议配合 `install --bin-shim` 将 `agy-fast-mcp` 加入 `PATH`）* |
 | **CLI 直调模式** *（供 Swarm Worker 及无 MCP 环境通过 `run_command` 调用）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
 | **独立 MCP Stdio 服务** *（供标准 MCP 客户端挂载；透传 `--tools`、`--schema-compat=minimal`、`--cli`）* | `npx -y agy-fast mcp` *（或 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
 | **生成 MCP 配置 / 通用规则** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `npx -y agy-fast mcp-config --rules` *（或 `node .../scripts/install.mjs mcp-config`）* |
@@ -363,7 +386,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | `AGY_FAST_CACHE_DIR` | 目录路径 *（默认 `~/.gemini/cache/agy-fast`）* | 覆盖本地缓存目录（存放 `config.json`、更新状态、锁文件与超限 `spills/` 溢写文件） |
 | `AGY_FAST_SPILL` | `1` *（默认）* \| `0` \| `off` | 开启/关闭超限结果自动溢写到 `<cache>/spills/`（针对截断的 `run_checks` / `apply_edits(verify)` / `batch_search` 保存完整输出；单文件上限 2 MiB、最多保留 20 份 FIFO 轮转） |
 | `AGY_FAST_RULES_PROFILE` | `default` *（默认）* \| `compact` | 覆盖 `rules/AGENTS.md` 常驻规则预设（`compact` 约 2.5 KB，较默认 8.1 KB 省 ~68% token；亦支持 `config --rules-profile`） |
-| `AGY_FAST_SWARM_RULES` | `off` *（默认）* \| `on` | 开启/关闭主会话 `SessionStart` 自动向工作区 `GEMINI.md` 注入 Swarm Worker CLI 规则（Git 仓库通过 `.git/info/exclude` 零污染、跳过已跟踪 `GEMINI.md`；亦支持 `config --swarm-rules on\|off`） |
+| `AGY_FAST_SWARM_RULES` | `on` *（默认）* \| `off` | 控制主会话 `SessionStart` 是否自动向工作区 `GEMINI.md` 注入 Swarm Worker CLI 规则（Git 仓库通过 `.git/info/exclude` 零污染、跳过已跟踪 `GEMINI.md`；亦支持 `config --swarm-rules on\|off`） |
 | `AGY_FAST_ALWAYS_LOAD` | 自动 *（Claude Code 为 `1`）* \| `0` \| `1` | 控制 `tools/list` 中的 `_meta["anthropic/alwaysLoad"]`（`0` 关闭，`1` 对任意客户端强制启用） |
 | `AGY_FAST_ALLOW_OUTSIDE_CWD` | `0` *（默认）* \| `1` | 默认禁止 `apply_edits` 向工作区 `cwd` 之外写入文件或指定 `verify.cwd`（含软链接逃逸）；仅在确需跨工作区写入时显式设为 `1` |
 | `AGY_FAST_EDITS_FORMAT` | `auto` *（默认）* \| `array` \| `string` | 控制 `apply_edits.edits` 参数格式策略（`auto` 在支持 `"eager": true` 的 CLI ≥1.5.8、桌面端 2.0、IDE 与第三方客户端统一走省 token 的强类型原生数组，在旧版懒加载 CLI 1.5.0–1.5.7 自动切换为 JSON 数组字符串以防 `[]` 丢参；服务端始终同时兼容两种格式） |
