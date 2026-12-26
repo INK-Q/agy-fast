@@ -572,7 +572,7 @@ describe("swarm-rules workspace GEMINI.md injection", () => {
         });
         assert.equal(blockedRes.status, "error");
         await assert.rejects(() => fs.stat(path.join(blockedRepo, "GEMINI.md")));
-        assert.equal(gitStatusPorcelain(blockedRepo), "");
+        await assert.rejects(() => fs.stat(path.join(tmp, "outside-exclude")));
       }
 
       // 6. Nested workspace with gitignore metacharacters escapes brackets in .git/info/exclude
