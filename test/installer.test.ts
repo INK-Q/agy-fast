@@ -607,21 +607,27 @@ describe("installer", () => {
         env,
         encoding: "utf8",
       });
-      assert.match(out, /Synced T3 Code ACP \(ac0a3dfd\)/);
+      assert.match(out, /Synced T3 Code ACP \(ac0a3dfd\) \(copied\)/);
       assert.match(out, /Synced GEMINI_HOME/);
       assert.match(out, /T3 Code ACP \(ac0a3dfd\): OK/);
       assert.match(out, /GEMINI_HOME: OK/);
+      const t3Stat = await fs.lstat(t3PluginDir);
+      const envStat = await fs.lstat(envPluginDir);
+      assert.equal(t3Stat.isSymbolicLink(), false);
+      assert.equal(t3Stat.isDirectory(), true);
+      const t3McpAfter = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      const primaryMcpAfter = JSON.parse(
+        await fs.readFile(path.join(primaryDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(t3McpAfter.mcpServers.fast.tools, undefined);
+      assert.equal(primaryMcpAfter.mcpServers.fast.tools.batch_search.eager, true);
       if (process.platform === "win32") {
-        assert.match(out, /Synced T3 Code ACP \(ac0a3dfd\) \(copied\)/);
-        const t3Stat = await fs.lstat(t3PluginDir);
-        const envStat = await fs.lstat(envPluginDir);
-        assert.equal(t3Stat.isSymbolicLink(), false);
-        assert.equal(t3Stat.isDirectory(), true);
         assert.equal(envStat.isSymbolicLink(), false);
         assert.equal(envStat.isDirectory(), true);
       } else {
-        assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), true);
-        assert.equal((await fs.lstat(envPluginDir)).isSymbolicLink(), true);
+        assert.equal(envStat.isSymbolicLink(), true);
       }
       assert.ok((await fs.stat(path.join(t3PluginDir, "dist", "mcp-server.mjs"))).isFile());
       assert.ok((await fs.stat(path.join(envPluginDir, "plugin.json"))).isFile());
@@ -936,28 +942,43 @@ describe("installer", () => {
       );
       await fs.mkdir(path.join(t3ProfileRoot, "config"), { recursive: true });
       await fs.mkdir(path.join(t3ProfileRoot, "antigravity-acp"), { recursive: true });
-      const env = makeIsolatedEnv(acpHome, { AGY_FAST_FORCE_ISOLATED_COPY: "1" });
-      delete env.AGY_FAST_TOOL_LOADING;
+      const acpHomeEnv = makeIsolatedEnv(acpHome);
+      delete acpHomeEnv.AGY_FAST_FORCE_ISOLATED_COPY;
+      delete acpHomeEnv.AGY_FAST_TOOL_LOADING;
+      const env = acpHomeEnv;
       const primaryDir = path.join(acpHome, ".gemini", "config", "plugins", "agy-fast");
       const t3PluginDir = path.join(t3ProfileRoot, "config", "plugins", "agy-fast");
+
+      // Also verify isolated GEMINI_HOME with antigravity-acp/ defaults to a copied lazy profile on POSIX & Windows
+      const acpGeminiHome = path.join(acpHome, "custom-acp-gemini-home");
+      await fs.mkdir(path.join(acpGeminiHome, "config"), { recursive: true });
+      await fs.mkdir(path.join(acpGeminiHome, "antigravity-acp"), { recursive: true });
+      env.GEMINI_HOME = acpGeminiHome;
+      const geminiHomePluginDir = path.join(acpGeminiHome, "config", "plugins", "agy-fast");
 
       execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
         env,
         encoding: "utf8",
       });
+      assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+      assert.equal((await fs.lstat(geminiHomePluginDir)).isSymbolicLink(), false);
       const acpCfg = JSON.parse(await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"));
+      const geminiHomeAcpCfg = JSON.parse(
+        await fs.readFile(path.join(geminiHomePluginDir, "mcp_config.json"), "utf8"),
+      );
       const desktopCfg = JSON.parse(
         await fs.readFile(path.join(primaryDir, "mcp_config.json"), "utf8"),
       );
       assert.equal(acpCfg.mcpServers.fast.tools, undefined);
+      assert.equal(geminiHomeAcpCfg.mcpServers.fast.tools, undefined);
       assert.equal(desktopCfg.mcpServers.fast.tools.batch_search.eager, true);
 
-      // Expected isolated MCP config matches the lazy ACP copy while Desktop stays eager.
+      // Expected isolated MCP config matches the lazy ACP copy while Desktop stays eager (no force-copy env needed).
       const installerMod = await import(pathToFileURL(INSTALL_SCRIPT).href);
       const prevForceCopy = process.env.AGY_FAST_FORCE_ISOLATED_COPY;
       const prevToolLoadingEnv = process.env.AGY_FAST_TOOL_LOADING;
       try {
-        process.env.AGY_FAST_FORCE_ISOLATED_COPY = "1";
+        delete process.env.AGY_FAST_FORCE_ISOLATED_COPY;
         delete process.env.AGY_FAST_TOOL_LOADING;
         const isoMode = installerMod.isolatedAcpToolLoading(
           { label: "T3 Code ACP (acp0lazy12345678)" },
@@ -966,6 +987,16 @@ describe("installer", () => {
           "",
         );
         assert.equal(isoMode, "lazy");
+        assert.equal(
+          installerMod.isolatedAcpToolLoading({ label: "GEMINI_HOME", isAcp: true }, "eager", {}, ""),
+          "lazy",
+        );
+        if (process.platform !== "win32") {
+          assert.equal(
+            installerMod.isolatedAcpToolLoading({ label: "GEMINI_HOME", isAcp: false }, "eager", {}, ""),
+            "eager",
+          );
+        }
         const expectedIsoMcp = installerMod.formatMcpConfigForMode(
           desktopCfg,
           isoMode,
@@ -4298,8 +4329,67 @@ describe("installer", () => {
         encoding: "utf8",
       });
 
-      // 1. ACP surface + eager + cli-1.5.25 (while agy --version reports 1.5.26): non-fatal ok=true, warns clearly
+      // 0. Default install already isolates T3 Code ACP as a lazy copy while Desktop stays eager:
+      //    no false-positive acpEagerRisk warning when only the isolated ACP profile is present.
       const lsEnv = buildEnv({ ANTIGRAVITY_LS_VERSION: "cli-1.5.25" });
+      const jsonDefaultSafe = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+          env: lsEnv,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(jsonDefaultSafe.ok, true);
+      assert.equal(jsonDefaultSafe.agyCliVersion, "1.5.26");
+      assert.equal(jsonDefaultSafe.toolLoading.acpEagerRisk, false);
+      assert.equal(jsonDefaultSafe.isolatedProfiles[0]?.toolLoading, "lazy");
+      assert.equal(jsonDefaultSafe.isolatedProfiles[0]?.eagerCount, 0);
+      assert.equal(jsonDefaultSafe.isolatedProfiles[0]?.acpEagerRisk, false);
+
+      // 0b. If an isolated ACP profile actually has eager tools (e.g. legacy POSIX symlink to eager
+      //     primary or explicit --tool-loading eager), doctor flags per-profile + top-level acpEagerRisk,
+      //     and config --reset restores Desktop=eager + ACP=lazy (clearing acpEagerRisk).
+      const primaryDir = path.join(home, ".gemini", "config", "plugins", "agy-fast");
+      const t3PluginDir = path.join(t3Root, "config", "plugins", "agy-fast");
+      if (process.platform !== "win32") {
+        await fs.rm(t3PluginDir, { recursive: true, force: true });
+        await fs.symlink(primaryDir, t3PluginDir, "dir");
+        const jsonLegacyLink = JSON.parse(
+          execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+            env: lsEnv,
+            encoding: "utf8",
+          }),
+        );
+        assert.equal(jsonLegacyLink.ok, true);
+        assert.equal(jsonLegacyLink.toolLoading.acpEagerRisk, true);
+        assert.equal(jsonLegacyLink.isolatedProfiles[0]?.mode, "symlink");
+        assert.equal(jsonLegacyLink.isolatedProfiles[0]?.toolLoading, "eager");
+        assert.equal(jsonLegacyLink.isolatedProfiles[0]?.acpEagerRisk, true);
+        const textLegacyLink = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor"], {
+          env: lsEnv,
+          encoding: "utf8",
+        });
+        assert.match(textLegacyLink, /eager MCP tools may fail on agy 1\.5\.25\+/);
+        assert.match(textLegacyLink, /linked ACP profile\(s\) share eager mcp_config\.json/);
+
+        // config --reset migrates the legacy POSIX symlink into a lazy copy while keeping primary eager
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--reset", "--quiet"], {
+          env: baseEnv,
+          encoding: "utf8",
+        });
+        assert.equal((await fs.lstat(t3PluginDir)).isSymbolicLink(), false);
+        const jsonAfterMigrate = JSON.parse(
+          execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+            env: lsEnv,
+            encoding: "utf8",
+          }),
+        );
+        assert.equal(jsonAfterMigrate.toolLoading.acpEagerRisk, false);
+        assert.equal(jsonAfterMigrate.isolatedProfiles[0]?.mode, "copied");
+        assert.equal(jsonAfterMigrate.isolatedProfiles[0]?.toolLoading, "lazy");
+      }
+
+      // 1. Shared primary ACP surface (~/.gemini/antigravity-acp) + eager + cli-1.5.25 (while agy --version reports 1.5.26): non-fatal ok=true, warns clearly
+      await fs.mkdir(path.join(home, ".gemini", "antigravity-acp"), { recursive: true });
       const json1525 = JSON.parse(
         execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
           env: lsEnv,

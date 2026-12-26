@@ -102,6 +102,7 @@ export interface ResolvedUpdaterSettings {
   channel: UpdateChannel;
   repoUrl: string;
   toolLoading: ToolLoadingMode;
+  hasExplicitToolLoading?: boolean;
   toolProfile: ToolProfile;
   tools: McpToolName[] | null;
   rulesProfile: RulesProfile;
@@ -975,6 +976,7 @@ export async function resolveUpdaterSettings(
 
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
+  const hasExplicitToolLoading = Boolean(envToolLoading ?? cfgToolLoading);
   const toolLoading: ToolLoadingMode = envToolLoading ?? cfgToolLoading ?? "eager";
 
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
@@ -1001,11 +1003,48 @@ export async function resolveUpdaterSettings(
     channel,
     repoUrl,
     toolLoading,
+    hasExplicitToolLoading,
     toolProfile,
     tools,
     rulesProfile,
     nodePath,
   };
+}
+
+export async function isIsolatedAcpPluginDir(
+  pluginDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
+  const resolved = path.resolve(pluginDir);
+  if (
+    /[/\\]\.t3[/\\]userdata[/\\]providers[/\\]antigravity[/\\][^/\\]+[/\\]config[/\\]plugins[/\\]agy-fast$/i.test(
+      resolved,
+    )
+  ) {
+    return true;
+  }
+  const pluginsParent = path.dirname(resolved);
+  const configParent = path.dirname(pluginsParent);
+  if (
+    path.basename(resolved).toLowerCase() !== "agy-fast" ||
+    path.basename(pluginsParent).toLowerCase() !== "plugins" ||
+    path.basename(configParent).toLowerCase() !== "config"
+  ) {
+    return false;
+  }
+  const profileRoot = path.dirname(configParent);
+  const defaultGeminiRoot = path.join(getHomeDir(env), ".gemini");
+  if (
+    canonicalizePathForStateKey(profileRoot) ===
+    canonicalizePathForStateKey(defaultGeminiRoot)
+  ) {
+    return false;
+  }
+  try {
+    return (await fs.stat(path.join(profileRoot, "antigravity-acp"))).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 export async function readInstalledVersion(pluginDir: string): Promise<string> {
@@ -2158,9 +2197,14 @@ export async function runPluginUpdate(
         env,
         existingCommand,
       });
+      const effectivePluginToolLoading: ToolLoadingMode =
+        !settings.hasExplicitToolLoading &&
+        (await isIsolatedAcpPluginDir(pluginDir, env))
+          ? "lazy"
+          : settings.toolLoading;
       await applyToolLoadingToMcpConfig(
         stagingDir,
-        settings.toolLoading,
+        effectivePluginToolLoading,
         settings.toolProfile,
         resolvedNode.command,
         settings.tools,

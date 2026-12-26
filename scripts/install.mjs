@@ -3069,15 +3069,28 @@ async function resolveEffectiveToolLoading(explicitOverride = "") {
   return parseToolLoadingValue(cfg.toolLoading) || "eager";
 }
 
+function isIsolatedAcpProfile(isolated) {
+  if (!isolated || typeof isolated !== "object") return false;
+  if (isolated.isAcp === true) return true;
+  return /^T3 Code ACP\b/i.test(String(isolated.label || ""));
+}
+
+function shouldCopyIsolatedProfile(isolated, installOpts = {}) {
+  if (installOpts.useLink) return false;
+  if (process.platform === "win32" || process.env.AGY_FAST_FORCE_ISOLATED_COPY === "1") {
+    return true;
+  }
+  return isIsolatedAcpProfile(isolated);
+}
+
 // agy 1.5.25+ drops ACP tools that mcp_config.json marks eager: they land in
-// neither the eager list nor the lazy list. Only a real copy can differ from
-// the Desktop/IDE install (a symlink shares that file). An explicit
-// --tool-loading, AGY_FAST_TOOL_LOADING, or a saved toolLoading still wins.
+// neither the eager list nor the lazy list. Non---link isolated ACP profiles
+// are copied across platforms so they can default to lazy while Desktop/IDE
+// stays eager. An explicit --tool-loading, AGY_FAST_TOOL_LOADING, or saved
+// toolLoading still wins.
 function isolatedAcpToolLoading(isolated, requested, installOpts = {}, savedToolLoading = "") {
-  if (!isolated?.label?.startsWith("T3 Code ACP")) return requested;
-  const copiedProfile =
-    process.platform === "win32" || process.env.AGY_FAST_FORCE_ISOLATED_COPY === "1";
-  if (!copiedProfile || installOpts.useLink) return requested;
+  if (!isIsolatedAcpProfile(isolated)) return requested;
+  if (!shouldCopyIsolatedProfile(isolated, installOpts)) return requested;
   if (installOpts.toolLoading) return requested;
   if (parseToolLoadingValue(process.env.AGY_FAST_TOOL_LOADING || "")) return requested;
   if (parseToolLoadingValue(savedToolLoading)) return requested;
@@ -3711,7 +3724,7 @@ async function discoverIsolatedPluginDirs(primaryGlobalDir) {
   const seen = new Set([primaryCompare]);
   const results = [];
 
-  const addCandidate = async (geminiRoot, label) => {
+  const addCandidate = async (geminiRoot, label, isAcp = false) => {
     const resolvedRoot = path.resolve(geminiRoot);
     const rootCompare = toComparePath(await canonicalizeExistingPath(resolvedRoot));
     if (rootCompare === defaultGeminiCompare) return;
@@ -3719,7 +3732,7 @@ async function discoverIsolatedPluginDirs(primaryGlobalDir) {
     const key = await canonicalizeEntryComparePath(pluginDir);
     if (seen.has(key)) return;
     seen.add(key);
-    results.push({ geminiRoot: resolvedRoot, pluginDir, label });
+    results.push({ geminiRoot: resolvedRoot, pluginDir, label, isAcp: Boolean(isAcp) });
   };
 
   // 1. T3 Code isolated Antigravity ACP provider profiles:
@@ -3734,7 +3747,7 @@ async function discoverIsolatedPluginDirs(primaryGlobalDir) {
       const hasConfig = await isDirSafe(path.join(profileRoot, "config"));
       const hasAcp = await isDirSafe(path.join(profileRoot, "antigravity-acp"));
       if (hasConfig || hasAcp) {
-        await addCandidate(profileRoot, `T3 Code ACP (${entry.name.slice(0, 8)})`);
+        await addCandidate(profileRoot, `T3 Code ACP (${entry.name.slice(0, 8)})`, true);
       }
     }
   } catch {
@@ -3749,7 +3762,7 @@ async function discoverIsolatedPluginDirs(primaryGlobalDir) {
       const hasConfig = await isDirSafe(path.join(resolvedEnv, "config"));
       const hasAcp = await isDirSafe(path.join(resolvedEnv, "antigravity-acp"));
       if (hasConfig || hasAcp) {
-        await addCandidate(resolvedEnv, "GEMINI_HOME");
+        await addCandidate(resolvedEnv, "GEMINI_HOME", hasAcp);
       }
     }
   }
@@ -3760,7 +3773,15 @@ async function discoverIsolatedPluginDirs(primaryGlobalDir) {
 async function inspectIsolatedPluginDir(isolated) {
   const stat = await lstatSafe(isolated.pluginDir);
   if (!stat) {
-    return { ...isolated, status: "missing", mode: null, linkTarget: null, version: null };
+    return {
+      ...isolated,
+      status: "missing",
+      mode: null,
+      linkTarget: null,
+      version: null,
+      toolLoading: null,
+      eagerCount: 0,
+    };
   }
   const configJson = await readJsonSafe(path.join(isolated.geminiRoot, "config", "config.json"));
   const disabledInConfig = configJson?.plugins?.[PLUGIN_NAME]?.enabled === false;
@@ -3768,6 +3789,18 @@ async function inspectIsolatedPluginDir(isolated) {
   const mcpExists = await pathExists(path.join(isolated.pluginDir, "dist", "mcp-server.mjs"));
   const valid = manifest?.name === PLUGIN_NAME && mcpExists;
   const version = typeof manifest?.version === "string" ? manifest.version : null;
+  const isoMcp = valid
+    ? await readJsonSafe(path.join(isolated.pluginDir, "mcp_config.json"))
+    : null;
+  const rawIsoTools = isoMcp?.mcpServers?.fast?.tools;
+  const isoToolEntries =
+    rawIsoTools && typeof rawIsoTools === "object" && !Array.isArray(rawIsoTools)
+      ? Object.values(rawIsoTools)
+      : [];
+  const eagerCount = isoToolEntries.filter(
+    (v) => v && typeof v === "object" && v.eager === true,
+  ).length;
+  const toolLoading = valid ? (eagerCount > 0 ? "eager" : "lazy") : null;
 
   if (stat.isSymbolicLink()) {
     let linkTarget = null;
@@ -3777,7 +3810,15 @@ async function inspectIsolatedPluginDir(isolated) {
       // ignore
     }
     if (!valid) {
-      return { ...isolated, status: "broken", mode: "symlink", linkTarget, version: null };
+      return {
+        ...isolated,
+        status: "broken",
+        mode: "symlink",
+        linkTarget,
+        version: null,
+        toolLoading: null,
+        eagerCount: 0,
+      };
     }
     if (disabledInConfig) {
       return {
@@ -3786,6 +3827,8 @@ async function inspectIsolatedPluginDir(isolated) {
         mode: "symlink",
         linkTarget,
         version,
+        toolLoading,
+        eagerCount,
       };
     }
     if (process.platform === "win32") {
@@ -3797,6 +3840,8 @@ async function inspectIsolatedPluginDir(isolated) {
         mode: "symlink",
         linkTarget,
         version,
+        toolLoading,
+        eagerCount,
         reason: "windows-junction-skipped-by-agy",
       };
     }
@@ -3806,11 +3851,21 @@ async function inspectIsolatedPluginDir(isolated) {
       mode: "symlink",
       linkTarget,
       version,
+      toolLoading,
+      eagerCount,
     };
   }
 
   if (!valid) {
-    return { ...isolated, status: "broken", mode: "copied", linkTarget: null, version: null };
+    return {
+      ...isolated,
+      status: "broken",
+      mode: "copied",
+      linkTarget: null,
+      version: null,
+      toolLoading: null,
+      eagerCount: 0,
+    };
   }
   return {
     ...isolated,
@@ -3818,6 +3873,8 @@ async function inspectIsolatedPluginDir(isolated) {
     mode: "copied",
     linkTarget: null,
     version,
+    toolLoading,
+    eagerCount,
   };
 }
 
@@ -3855,11 +3912,10 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   await assertRemovableTarget(isolated.pluginDir, isoStat);
   const { preserved: preservedIsoLocalRules, skipped: skippedIsoLocalRules } =
     await snapshotLocalRuleFiles(isolated.pluginDir);
-  // Windows copies isolated profiles because agy.exe skips junctions. Tests set
-  // AGY_FAST_FORCE_ISOLATED_COPY=1 to exercise that copy path on other platforms.
-  const shouldCopyIsolated =
-    !opts.useLink &&
-    (process.platform === "win32" || process.env.AGY_FAST_FORCE_ISOLATED_COPY === "1");
+  // Isolated ACP profiles (all platforms) and Windows isolated profiles copy a real directory:
+  // ACP needs its own lazy mcp_config.json while Desktop/IDE stays eager, and Windows agy.exe
+  // skips NTFS junctions inside config/plugins/. Tests may also set AGY_FAST_FORCE_ISOLATED_COPY=1.
+  const shouldCopyIsolated = shouldCopyIsolatedProfile(isolated, opts);
   // On Windows, copy isolated profiles as real directories because Go's os.ReadDir()
   // in agy.exe skips NTFS junctions inside config/plugins/ (DirEntry.IsDir() === false).
   // Seed primary rules/*.local.md missing from the isolated profile without overwriting
@@ -5108,18 +5164,6 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const geminiRootDir = process.env.GEMINI_HOME?.trim()
     ? path.resolve(expandHomePath(process.env.GEMINI_HOME.trim()))
     : path.join(getHomeDir(), ".gemini");
-  const hasAcpSurface =
-    isolatedProfiles.some(
-      (iso) => /acp/i.test(iso.label) || /antigravity-acp/i.test(iso.pluginDir),
-    ) ||
-    /antigravity-acp$/i.test(
-      (process.env.ANTIGRAVITY_APP_DATA_DIR || "").trim().replace(/[\\/]+$/, ""),
-    ) ||
-    /\bacp\b|antigravity[-_\s]?acp/i.test(hostEnvLabel) ||
-    Boolean(
-      doctorOpts.checkIsolated &&
-        (await isDirSafe(path.join(geminiRootDir, "antigravity-acp"))),
-    );
   const rawLsVersion = process.env.ANTIGRAVITY_LS_VERSION?.trim() || "";
   const detectedCliSemver = validHostOverride
     ? /^(?:cli|acp)/i.test(validHostOverride)
@@ -5128,10 +5172,32 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     : rawLsVersion && /^(?:antigravity[-_\s]?)?(?:cli|acp)/i.test(rawLsVersion)
       ? extractSemverFromLabel(rawLsVersion)
       : agyProbe.version;
-  const acpEagerRisk =
-    totalEagerCount > 0 &&
-    hasAcpSurface &&
-    (detectedCliSemver === null || compareSemverSimple(detectedCliSemver, "1.5.25") >= 0);
+  const acpVersionAtRisk =
+    detectedCliSemver === null || compareSemverSimple(detectedCliSemver, "1.5.25") >= 0;
+  const targetHasDirectAcpSurface =
+    /antigravity-acp$/i.test(
+      (process.env.ANTIGRAVITY_APP_DATA_DIR || "").trim().replace(/[\\/]+$/, ""),
+    ) ||
+    /\bacp\b|antigravity[-_\s]?acp/i.test(hostEnvLabel) ||
+    /[/\\]\.t3[/\\]userdata[/\\]providers[/\\]antigravity[/\\]/i.test(targetDir) ||
+    Boolean(
+      doctorOpts.checkIsolated &&
+        (await isDirSafe(path.join(geminiRootDir, "antigravity-acp"))),
+    );
+  for (const iso of isolatedProfiles) {
+    const isoIsAcp =
+      isIsolatedAcpProfile(iso) || /acp/i.test(iso.label) || /antigravity-acp/i.test(iso.pluginDir);
+    iso.acpEagerRisk = Boolean(
+      isoIsAcp &&
+        iso.status === "ok" &&
+        (iso.eagerCount || 0) > 0 &&
+        acpVersionAtRisk,
+    );
+  }
+  const eagerIsolatedAcpProfiles = isolatedProfiles.filter((iso) => iso.acpEagerRisk);
+  const targetAcpEagerRisk =
+    totalEagerCount > 0 && targetHasDirectAcpSurface && acpVersionAtRisk;
+  const acpEagerRisk = targetAcpEagerRisk || eagerIsolatedAcpProfiles.length > 0;
 
   const availCmp = updaterState.availableVersion
     ? compareSemverSimple(updaterState.availableVersion, installedVersion)
@@ -5377,6 +5443,21 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
         console.log(
           '      Warning: Antigravity ACP (1.5.25+) may fail to load eager MCP tools ("tool ... is not enabled for server agy-fast_fast"); remove the "tools": { ... "eager": true } block in mcp_config.json manually if affected.',
         );
+      } else if (!targetAcpEagerRisk && eagerIsolatedAcpProfiles.length > 0) {
+        const hasLinkedAcp = eagerIsolatedAcpProfiles.some((iso) => iso.mode === "symlink");
+        if (hasLinkedAcp) {
+          console.log(
+            `      Warning: Antigravity ACP (1.5.25+) may fail to load eager MCP tools ("tool ... is not enabled for server agy-fast_fast"); linked ACP profile(s) share eager mcp_config.json — run 'node "${installerScriptPath}" update' (or 'node "${installerScriptPath}" config --tool-loading lazy${targetFlag}') to isolate ACP as lazy.`,
+          );
+        } else if (detectedCliSemver !== null) {
+          console.log(
+            `      Warning: Antigravity ACP (1.5.25+) may fail to load eager MCP tools ("tool ... is not enabled for server agy-fast_fast"); isolated ACP profile(s) use eager mode — run 'node "${installerScriptPath}" config --reset${targetFlag}' (keeps Desktop eager, ACP lazy) or 'node "${installerScriptPath}" config --tool-loading lazy${targetFlag}'.`,
+          );
+        } else {
+          console.log(
+            `      Note: Antigravity ACP profile(s) detected with eager mode; if tools fail to load on agy 1.5.25+, run 'node "${installerScriptPath}" config --reset${targetFlag}' or 'node "${installerScriptPath}" config --tool-loading lazy${targetFlag}'.`,
+          );
+        }
       } else if (detectedCliSemver !== null) {
         console.log(
           `      Warning: Antigravity ACP (1.5.25+) may fail to load eager MCP tools ("tool ... is not enabled for server agy-fast_fast"); if affected, run 'node "${installerScriptPath}" config --tool-loading lazy${targetFlag}'.`,
@@ -5562,17 +5643,20 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     for (const iso of isolatedProfiles) {
       let desc;
       if (iso.status === "ok") {
+        const acpRiskSuffix = iso.acpEagerRisk
+          ? "; eager MCP tools may fail on agy 1.5.25+"
+          : "";
         if (iso.mode === "symlink") {
-          desc = `OK (linked -> ${iso.linkTarget})`;
+          desc = `OK (linked -> ${iso.linkTarget}${acpRiskSuffix})`;
         } else if (
           iso.version &&
           installedVersion &&
           installedVersion !== "unknown" &&
           iso.version !== installedVersion
         ) {
-          desc = `OK (installed v${iso.version}; primary is v${installedVersion} — run 'update' or 'install' to sync)`;
+          desc = `OK (installed v${iso.version}; primary is v${installedVersion} — run 'update' or 'install' to sync${acpRiskSuffix})`;
         } else {
-          desc = `OK (installed v${iso.version || "unknown"})`;
+          desc = `OK (installed v${iso.version || "unknown"}${acpRiskSuffix})`;
         }
       } else if (iso.status === "unsupported-link") {
         desc = `UNSUPPORTED LINK (${iso.pluginDir} -> ${iso.linkTarget || "unknown"} — Windows NTFS junctions in config/plugins/ are skipped by agy.exe; run 'install' or 'update' to convert to a real directory)`;
@@ -6180,22 +6264,41 @@ async function runConfig(opts) {
       const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
       if (isGlobalTarget && !opts.skipAcp) {
         const savedToolLoading = parseToolLoadingValue(cfg?.toolLoading || "");
+        const dstRealCompare = toComparePath(await canonicalizeExistingPath(resolvedDst));
         const isolatedTargets = await discoverIsolatedPluginDirs(resolvedDst);
         for (const iso of isolatedTargets) {
-          const isoToolLoading = isolatedAcpToolLoading(
-            iso,
-            targetToolLoading,
-            opts,
-            savedToolLoading,
-          );
-          await applyToolLoadingToCopiedPluginDir(
-            iso.pluginDir,
-            isoToolLoading,
-            targetToolProfile,
-            resolvedNode.command,
-            targetTools,
-          );
-          await applyNodeCommandToCopiedHooks(iso.pluginDir, resolvedNode.command);
+          const isoStat = await lstatSafe(iso.pluginDir);
+          const isLegacyLinkToPrimary =
+            Boolean(isoStat?.isSymbolicLink()) &&
+            shouldCopyIsolatedProfile(iso, { useLink: false }) &&
+            toComparePath(await canonicalizeExistingPath(iso.pluginDir)) === dstRealCompare;
+          if (isLegacyLinkToPrimary) {
+            await syncIsolatedPluginDir(resolvedDst, resolvedDst, iso, {
+              ...opts,
+              useLink: false,
+              quiet: true,
+              effectiveToolLoading: targetToolLoading,
+              effectiveToolProfile: targetToolProfile,
+              effectiveTools: targetTools,
+              effectiveRulesProfile: effective.rulesProfile,
+              effectiveNodeCommand: resolvedNode.command,
+            });
+          } else {
+            const isoToolLoading = isolatedAcpToolLoading(
+              iso,
+              targetToolLoading,
+              opts,
+              savedToolLoading,
+            );
+            await applyToolLoadingToCopiedPluginDir(
+              iso.pluginDir,
+              isoToolLoading,
+              targetToolProfile,
+              resolvedNode.command,
+              targetTools,
+            );
+            await applyNodeCommandToCopiedHooks(iso.pluginDir, resolvedNode.command);
+          }
         }
       }
       if (hasToolPrefChange) {
@@ -6234,9 +6337,33 @@ async function runConfig(opts) {
     if (rulesRes.applied) {
       const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
       if (isGlobalTarget && !opts.skipAcp) {
+        const dstRealCompare = toComparePath(await canonicalizeExistingPath(resolvedDst));
+        const existingPrimaryMcp = await readJsonSafe(path.join(resolvedDst, "mcp_config.json"));
+        const primaryNodeCmd =
+          typeof existingPrimaryMcp?.mcpServers?.fast?.command === "string"
+            ? existingPrimaryMcp.mcpServers.fast.command
+            : resolveNodeCommandForPlugin({ modeOrPath: effective.nodePath || "auto" }).command;
         const isolatedTargets = await discoverIsolatedPluginDirs(resolvedDst);
         for (const iso of isolatedTargets) {
-          await applyRulesProfileToCopiedPluginDir(iso.pluginDir, targetRulesProfile);
+          const isoStat = await lstatSafe(iso.pluginDir);
+          const isLegacyLinkToPrimary =
+            Boolean(isoStat?.isSymbolicLink()) &&
+            shouldCopyIsolatedProfile(iso, { useLink: false }) &&
+            toComparePath(await canonicalizeExistingPath(iso.pluginDir)) === dstRealCompare;
+          if (isLegacyLinkToPrimary) {
+            await syncIsolatedPluginDir(resolvedDst, resolvedDst, iso, {
+              ...opts,
+              useLink: false,
+              quiet: true,
+              effectiveToolLoading: effective.toolLoading,
+              effectiveToolProfile: effective.toolProfile,
+              effectiveTools: Array.isArray(effective.tools) ? [...effective.tools] : null,
+              effectiveRulesProfile: targetRulesProfile,
+              effectiveNodeCommand: primaryNodeCmd,
+            });
+          } else {
+            await applyRulesProfileToCopiedPluginDir(iso.pluginDir, targetRulesProfile);
+          }
         }
       }
       appliedRulesProfileNote = `Applied rulesProfile='${targetRulesProfile}' to ${path.join(resolvedDst, "rules", "AGENTS.md")} (start a new session to take effect).`;
@@ -6676,8 +6803,9 @@ async function runUpdate(opts) {
       );
       for (const isolated of isolatedTargets) {
         const info = await inspectIsolatedPluginDir(isolated);
+        const shouldCopyIso = shouldCopyIsolatedProfile(isolated, { useLink: false });
         const resolvedLinkTarget =
-          process.platform !== "win32" &&
+          !shouldCopyIso &&
           (info.status === "ok" || info.status === "disabled") &&
           info.mode === "symlink"
             ? await canonicalizeExistingPath(isolated.pluginDir)
@@ -6686,7 +6814,7 @@ async function runUpdate(opts) {
           resolvedLinkTarget !== null &&
           toComparePath(resolvedLinkTarget) === linkTargetCompare;
         let alreadySyncedCopy =
-          (process.platform === "win32" || process.env.AGY_FAST_FORCE_ISOLATED_COPY === "1") &&
+          shouldCopyIso &&
           parsed.status === "up-to-date" &&
           !opts.force &&
           !opts.toolLoading &&
@@ -7350,6 +7478,7 @@ export {
   getDefaultBinShimDirs,
   inspectBinShim,
   isInsideNodeModules,
+  isIsolatedAcpProfile,
   isPowerShellExecutionPolicyPermissive,
   isolatedAcpToolLoading,
   parseRulesProfileValue,
@@ -7362,6 +7491,7 @@ export {
   renderWindowsPs1Shim,
   resolveNodeCommandForPlugin,
   resolveWindowsPs1NodeExecutable,
+  shouldCopyIsolatedProfile,
   writeFileAtomically,
 };
 
