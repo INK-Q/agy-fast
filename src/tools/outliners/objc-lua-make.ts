@@ -2,6 +2,26 @@ import { findBraceBlockEnd, scanBracesOnLine } from "./brace-scanner.js";
 import { extractCLikeSymbols } from "./c-like.js";
 import type { ScanState, SymbolEntry } from "./types.js";
 
+function skipBalancedGroup(s: string, start: number, openCh: string, closeCh: string): number {
+  let i = start;
+  let d = 0;
+  while (i < s.length) {
+    const ch = s[i]!;
+    if (ch === '"' || ch === "'") {
+      i++;
+      while (i < s.length) {
+        if (s[i] === "\\") i += 2;
+        else if (s[i++] === ch) break;
+      }
+      continue;
+    }
+    if (ch === openCh) d++;
+    else if (ch === closeCh && --d === 0) return i + 1;
+    i++;
+  }
+  return i;
+}
+
 function parseObjCSelector(header: string): string | null {
   const s = header.trim();
   const sign = s[0];
@@ -10,13 +30,7 @@ function parseObjCSelector(header: string): string | null {
   const skip = () => {
     while (i < s.length && /\s/.test(s[i]!)) i++;
     if (s[i] === "(") {
-      for (let d = 0; i < s.length; i++) {
-        if (s[i] === "(") d++;
-        else if (s[i] === ")" && --d === 0) {
-          i++;
-          break;
-        }
-      }
+      i = skipBalancedGroup(s, i, "(", ")");
       while (i < s.length && /\s/.test(s[i]!)) i++;
     }
   };
@@ -33,6 +47,14 @@ function parseObjCSelector(header: string): string | null {
   while (i < s.length) {
     while (i < s.length && /\s/.test(s[i]!)) i++;
     if (i >= s.length || s[i] === ",") break;
+    if (s[i] === "(") {
+      i = skipBalancedGroup(s, i, "(", ")");
+      continue;
+    }
+    if (s[i] === "[") {
+      i = skipBalancedGroup(s, i, "[", "]");
+      continue;
+    }
     const id = ident();
     while (i < s.length && /\s/.test(s[i]!)) i++;
     if (s[i] === ":") {
@@ -41,36 +63,105 @@ function parseObjCSelector(header: string): string | null {
       skip();
       ident();
     } else if (id) {
-      if (parts.length === 0) parts.push(id);
-      break;
-    } else i++;
+      if (parts.length === 0) {
+        parts.push(id);
+        break;
+      }
+      // Parameter attributes (`__unused`, `nullable`) or trailing method macros
+      // (`NS_SWIFT_NAME(foo(bar:))`, `API_AVAILABLE(...)`, `__attribute__((...))`):
+      // skip any attached `(...)` group so colons inside macro args do not pollute
+      // the selector, and continue scanning for subsequent selector keywords.
+      if (s[i] === "(") {
+        i = skipBalancedGroup(s, i, "(", ")");
+      }
+    } else {
+      i++;
+    }
   }
   return parts.length > 0 ? `${sign}[${parts.join("")}]` : null;
+}
+
+function stripObjCHeaderLine(
+  line: string,
+  state: { inBlockComment: boolean },
+): { clean: string; semiIdx: number; braceIdx: number } {
+  let out = "";
+  let semiIdx = -1;
+  let braceIdx = -1;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    const next = line[i + 1];
+    if (state.inBlockComment) {
+      if (ch === "*" && next === "/") {
+        state.inBlockComment = false;
+        out += " ";
+        i++;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") break;
+    if (ch === "/" && next === "*") {
+      state.inBlockComment = true;
+      out += " ";
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      out += ch;
+      i++;
+      while (i < line.length) {
+        const c = line[i]!;
+        out += c;
+        if (c === "\\") {
+          if (i + 1 < line.length) out += line[++i]!;
+        } else if (c === ch) {
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === ";" && semiIdx < 0 && braceIdx < 0) semiIdx = out.length;
+    if (ch === "{" && braceIdx < 0 && semiIdx < 0) braceIdx = out.length;
+    out += ch;
+  }
+  return { clean: out, semiIdx, braceIdx };
 }
 
 function collectObjCMethodHeader(
   lines: string[],
   startIdx: number,
   declOnly: boolean,
-): string | null {
+): { selector: string; headerEndLine: number } | null {
   const parts: string[] = [];
-  const lim = Math.min(lines.length, startIdx + 12);
+  const lim = Math.min(lines.length, startIdx + 40);
+  const cmtState = { inBlockComment: false };
+  let headerEndLine = startIdx + 1;
   for (let i = startIdx; i < lim; i++) {
-    const line = lines[i]!.replace(/\/\/.*$/, "");
-    const b = line.indexOf("{");
-    const sc = line.indexOf(";");
-    if (sc >= 0 && (b < 0 || sc < b)) {
+    if (i > startIdx && !cmtState.inBlockComment) {
+      const rawTrim = lines[i]!.trimStart();
+      if (/^@end\b/.test(rawTrim) || (declOnly && /^[-+]\s*(?:\(|[A-Za-z_])/.test(rawTrim))) {
+        break;
+      }
+    }
+    const { clean, semiIdx, braceIdx } = stripObjCHeaderLine(lines[i]!, cmtState);
+    if (semiIdx >= 0 && (braceIdx < 0 || semiIdx < braceIdx)) {
       if (!declOnly) return null;
-      parts.push(line.slice(0, sc));
+      parts.push(clean.slice(0, semiIdx));
+      headerEndLine = i + 1;
       break;
     }
-    if (b >= 0) {
-      parts.push(line.slice(0, b));
+    if (braceIdx >= 0) {
+      if (declOnly) return null;
+      parts.push(clean.slice(0, braceIdx));
+      headerEndLine = i + 1;
       break;
     }
-    parts.push(line);
+    parts.push(clean);
+    if (clean.trim()) headerEndLine = i + 1;
   }
-  return parseObjCSelector(parts.join(" "));
+  const selector = parseObjCSelector(parts.join(" "));
+  return selector ? { selector, headerEndLine } : null;
 }
 
 export function extractObjCSymbols(lines: string[]): SymbolEntry[] {
@@ -124,10 +215,10 @@ export function extractObjCSymbols(lines: string[]): SymbolEntry[] {
     }
     if (ln <= active.skipTo) continue;
     if (active.braces === 0 && /^[-+]\s*(?:\(|[A-Za-z_])/.test(trimmed)) {
-      const sel = collectObjCMethodHeader(lines, i, active.declOnly);
-      if (sel) {
-        const endLine = findBraceBlockEnd(lines, i, "c");
-        syms.push({ kind: "method", name: sel, startLine: ln, endLine, depth: 1 });
+      const hdr = collectObjCMethodHeader(lines, i, active.declOnly);
+      if (hdr) {
+        const endLine = active.declOnly ? hdr.headerEndLine : findBraceBlockEnd(lines, i, "c");
+        syms.push({ kind: "method", name: hdr.selector, startLine: ln, endLine, depth: 1 });
         active.skipTo = endLine;
         continue;
       }
@@ -160,9 +251,8 @@ function luaLongOpen(line: string, pos: number): [string, number] | null {
 export function extractLuaSymbols(lines: string[]): SymbolEntry[] {
   const symbols: SymbolEntry[] = [];
   let longClose: string | null = null;
-  const stack: Array<{ kind: "fn" | "blk" | "rep"; sym?: SymbolEntry }> = [];
+  const stack: Array<{ kind: "fn" | "blk" | "rep"; sym?: SymbolEntry; awaitDo?: boolean }> = [];
   let fnDepth = 0;
-  let awaitDo = false;
   const fnRe = /^(?:local\s+)?function\s+([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)*)\s*\(/;
   const assignRe = /^(?:local\s+)?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*=\s*function\s*\(/;
 
@@ -235,10 +325,10 @@ export function extractLuaSymbols(lines: string[]): SymbolEntry[] {
           fnDepth++;
         } else if (w === "if") stack.push({ kind: "blk" });
         else if (w === "for" || w === "while") {
-          stack.push({ kind: "blk" });
-          awaitDo = true;
+          stack.push({ kind: "blk", awaitDo: true });
         } else if (w === "do") {
-          if (awaitDo) awaitDo = false;
+          const top = stack[stack.length - 1];
+          if (top?.kind === "blk" && top.awaitDo) top.awaitDo = false;
           else stack.push({ kind: "blk" });
         } else if (w === "repeat") stack.push({ kind: "rep" });
         else if (w === "until") {
@@ -281,7 +371,7 @@ function hasBalancedMakeDelims(s: string): boolean {
 export function extractMakefileSymbols(lines: string[]): SymbolEntry[] {
   const symbols: SymbolEntry[] = [];
   const defineRe = /^\s*(?:export\s+|override\s+)*define\s+([A-Za-z0-9_.-]+)/;
-  const assignRe = /^\s*(?:export\s+|override\s+|private\s+)*[A-Za-z0-9_.-]+\s*(?:\+|:|\?|!)?=/;
+  const assignRe = /^\s*(?:export\s+|override\s+|private\s+)*[A-Za-z0-9_.-]+\s*(?:\+|::?:?|\?|!)?=/;
   const lhsRe = /^[A-Za-z0-9_./$(){}%-]+(?:[ \t]+[A-Za-z0-9_./$(){}%-]+)*$/;
   const skipBlankOrHash = (idx: number) => {
     while (idx < lines.length && (!lines[idx]!.trim() || lines[idx]!.trimStart().startsWith("#"))) idx++;
@@ -309,33 +399,39 @@ export function extractMakefileSymbols(lines: string[]): SymbolEntry[] {
       continue;
     }
     const colon = line.indexOf(":");
-    if (colon > 0 && line[colon + 1] !== "=" && line[colon + 1] !== ":" && !line.startsWith(" ")) {
-      const lhs = line.slice(0, colon).trimEnd();
-      if (lhs && lhsRe.test(lhs) && hasBalancedMakeDelims(lhs) && !assignRe.test(line.slice(colon + 1))) {
-        const name = lhs.replace(/[ \t]+/g, " ");
-        let j = i;
-        while (j < lines.length && lines[j]!.trimEnd().endsWith("\\")) j++;
-        if (MAKE_SPECIAL_RE.test(name.split(" ")[0]!)) {
-          i = j + 1;
+    if (colon > 0 && !line.startsWith(" ")) {
+      const isDoubleColon = line[colon + 1] === ":";
+      const afterSepIdx = colon + (isDoubleColon ? 2 : 1);
+      if (line[afterSepIdx] !== "=" && line[afterSepIdx] !== ":") {
+        const lhs = line.slice(0, colon).trimEnd();
+        const rhs = line.slice(afterSepIdx);
+        if (lhs && lhsRe.test(lhs) && hasBalancedMakeDelims(lhs) && !assignRe.test(rhs)) {
+          const name = lhs.replace(/[ \t]+/g, " ");
+          let j = i;
+          while (j < lines.length && lines[j]!.trimEnd().endsWith("\\")) j++;
+          if (MAKE_SPECIAL_RE.test(name.split(" ")[0]!)) {
+            i = j + 1;
+            continue;
+          }
+          const startLine = i + 1;
+          let endLine = ++j;
+          while (j < lines.length) {
+            if (lines[j]!.startsWith("\t")) {
+              while (j + 1 < lines.length && lines[j]!.trimEnd().endsWith("\\")) j++;
+              endLine = ++j;
+              continue;
+            }
+            const next = skipBlankOrHash(j);
+            if (next > j && next < lines.length && lines[next]!.startsWith("\t")) {
+              j = next;
+              continue;
+            }
+            break;
+          }
+          symbols.push({ kind: "target", name, startLine, endLine, depth: 0 });
+          i = j;
           continue;
         }
-        const startLine = i + 1;
-        let endLine = ++j;
-        while (j < lines.length) {
-          if (lines[j]!.startsWith("\t")) {
-            endLine = ++j;
-            continue;
-          }
-          const next = skipBlankOrHash(j);
-          if (next > j && next < lines.length && lines[next]!.startsWith("\t")) {
-            j = next;
-            continue;
-          }
-          break;
-        }
-        symbols.push({ kind: "target", name, startLine, endLine, depth: 0 });
-        i = j;
-        continue;
       }
     }
     i++;
