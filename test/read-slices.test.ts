@@ -4003,6 +4003,31 @@ describe("read_slices", () => {
     }
   });
 
+  it("deduplicates duplicate outlines and coalesces overlapping or adjacent slice ranges per file", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-coalesce-"));
+    try {
+      const lines = Array.from({ length: 12 }, (_, i) => `export const line${i + 1} = ${i + 1};`);
+      await fs.writeFile(path.join(dir, "dup.ts"), lines.join("\n"), "utf8");
+
+      const res = await runReadSlices({
+        cwd: dir,
+        outlines: ["dup.ts", "./dup.ts"],
+        lineRanges: ["dup.ts:1-3,3-5", "dup.ts:6-8,11-12"],
+      });
+      assert.equal(res.isError, false);
+      // Outline emitted only once despite duplicate path
+      assert.equal(res.text.match(/## Outline: dup\.ts/g)?.length, 1);
+      // Slice header emitted once, with 1-3 + 3-5 + 6-8 coalesced into L1-L8 and 11-12 kept separate
+      assert.equal(res.text.match(/## Slice: dup\.ts/g)?.length, 1);
+      assert.match(res.text, /--- L1-L8 \(of 12\) ---/);
+      assert.match(res.text, /--- L11-L12 \(of 12\) ---/);
+      assert.doesNotMatch(res.text, /--- L3-L5/);
+      assert.doesNotMatch(res.text, /--- L6-L8/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("extracts multi-line C/C++ return-type functions without misclassifying struct variables or struct-pointer return types", () => {
     const cDoc = [
       "struct host_state {", // 1
