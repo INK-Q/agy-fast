@@ -929,6 +929,22 @@ const CLIKE_RETURN_LINE_EXCLUDED_LEAD = new Set(
   ),
 );
 
+function skipBalancedAngles(s: string, start: number): number | null {
+  if (s[start] !== "<") return start;
+  let depth = 0;
+  for (let i = start; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === "<") depth++;
+    else if (ch === ">") {
+      depth--;
+      if (depth === 0) return i + 1;
+    } else if (ch === ";" || ch === "{") {
+      return null;
+    }
+  }
+  return null;
+}
+
 /**
  * Determine whether a matched C/C++ `struct`/`enum`/`union`/`class` line is an
  * actual type definition rather than a variable declaration or return type
@@ -940,13 +956,18 @@ function isCppTypeDefinitionLine(
   lines: string[],
   lineIdx: number,
 ): boolean {
-  const after = code.slice(matchEnd).trim();
+  let after = code.slice(matchEnd).trim();
+  if (after.startsWith("<")) {
+    const closed = skipBalancedAngles(after, 0);
+    if (closed === null) return false;
+    after = after.slice(closed).trim();
+  }
   if (after.length > 0) {
     if (
       after.startsWith("{") ||
       after.startsWith(":") ||
       after.startsWith("[[") ||
-      /^(?:final|alignas|__attribute__)\b/.test(after)
+      /^(?:final|alignas|__attribute__|requires)\b/.test(after)
     ) {
       return true;
     }
@@ -959,7 +980,7 @@ function isCppTypeDefinitionLine(
     if (peek.isPreprocessor) continue;
     const t = peek.code.trim();
     if (!t) continue;
-    return t.startsWith("{") || t.startsWith(":");
+    return t.startsWith("{") || t.startsWith(":") || /^requires\b/.test(t);
   }
   return false;
 }
@@ -971,10 +992,22 @@ function isCppTypeDefinitionLine(
 function isStandaloneCppReturnTypeLine(code: string): boolean {
   const trimmed = code.trim();
   if (!trimmed || trimmed.length > 256) return false;
-  if (/[;{}()=?,]/.test(trimmed) || trimmed.endsWith(":")) return false;
+  if (/[;{}()=?]/.test(trimmed) || trimmed.endsWith(":")) return false;
+  let angleDepth = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (ch === "<") angleDepth++;
+    else if (ch === ">") {
+      if (angleDepth === 0) return false;
+      angleDepth--;
+    } else if (ch === "," && angleDepth === 0) {
+      return false;
+    }
+  }
+  if (angleDepth !== 0) return false;
   const cleaned = trimmed.replace(/^extern\s+"C"\s*/, "").trim();
   if (!cleaned || !/[A-Za-z_]/.test(cleaned)) return false;
-  if (!/^[A-Za-z0-9_:*&<>[\]\s]+$/.test(cleaned)) return false;
+  if (!/^[A-Za-z0-9_:*&<>[\],\s]+$/.test(cleaned)) return false;
   const leadWord = /^([A-Za-z_]\w*)/.exec(cleaned)?.[1];
   if (leadWord && CLIKE_RETURN_LINE_EXCLUDED_LEAD.has(leadWord)) return false;
   return true;

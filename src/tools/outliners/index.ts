@@ -127,11 +127,15 @@ export function extractSymbolsFromLines(filePath: string, lines: string[]): Symb
     case ".cc":
     case ".cpp":
     case ".cxx":
-    case ".h":
     case ".hh":
     case ".hpp":
     case ".hxx":
       return extractCLikeSymbols(lines, cLikeDialectForExt(ext));
+    case ".h":
+      if (lines.some((l) => /^\s*@(?:interface|protocol|implementation)\b/.test(l))) {
+        return extractObjCSymbols(lines);
+      }
+      return extractCLikeSymbols(lines, "c-cpp");
     case ".m":
     case ".mm":
       return extractObjCSymbols(lines);

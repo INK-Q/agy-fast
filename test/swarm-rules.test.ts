@@ -432,4 +432,163 @@ describe("swarm-rules workspace GEMINI.md injection", () => {
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
+
+  it("preserves active GEMINI.md on config --reset, honors config --swarm-rules off under GEMINI_HOME, and hardens symlinked/readonly git repos", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-swarm-regressions-"));
+    try {
+      const home = path.join(tmp, "home");
+      const targetDir = path.join(home, ".gemini", "config", "plugins", "agy-fast");
+      const acpHome = path.join(tmp, "custom-acp-home");
+      const repoWs = path.join(tmp, "repo-ws");
+      await fs.mkdir(home, { recursive: true });
+      await fs.mkdir(path.join(acpHome, "antigravity-acp"), { recursive: true });
+      await fs.mkdir(repoWs, { recursive: true });
+      initGitRepo(repoWs);
+
+      const baseEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: home,
+        USERPROFILE: home,
+        AGY_FAST_AUTO_UPDATE: "off",
+      };
+      delete baseEnv.AGY_FAST_CACHE_DIR;
+      delete baseEnv.GEMINI_HOME;
+      delete baseEnv.AGY_FAST_SWARM_RULES;
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", targetDir, "--no-enable", "--no-acp"],
+        { env: baseEnv, encoding: "utf8" },
+      );
+
+      // 1. Default-on SessionStart injects GEMINI.md; config --reset must NOT wipe active GEMINI.md while keeping swarmRules=on
+      const startRes = spawnSync(process.execPath, [HOOK_SCRIPT], {
+        input: JSON.stringify({ cwd: repoWs }),
+        env: { ...baseEnv, PLUGIN_ROOT: targetDir },
+        encoding: "utf8",
+      });
+      assert.equal(startRes.status, 0);
+      assert.ok((await fs.stat(path.join(repoWs, "GEMINI.md"))).isFile());
+
+      const resetJson = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "config", "--target", targetDir, "--reset", "--json"],
+          { env: baseEnv, encoding: "utf8" },
+        ),
+      );
+      assert.equal(resetJson.effective.swarmRules, true);
+      assert.equal(resetJson.swarmRulesCleanupNote, undefined);
+      assert.ok((await fs.stat(path.join(repoWs, "GEMINI.md"))).isFile());
+
+      // 2. After config --swarm-rules off (persisted in ~/.gemini/cache/agy-fast/config.json),
+      //    GEMINI_HOME sessions must also respect swarmRules=off via fallback!
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--target", targetDir, "--swarm-rules", "off"],
+        { env: baseEnv, encoding: "utf8" },
+      );
+      await assert.rejects(() => fs.stat(path.join(repoWs, "GEMINI.md")));
+      assert.equal(
+        isSwarmRulesEnabled({ ...baseEnv, GEMINI_HOME: acpHome }),
+        false,
+        "GEMINI_HOME session must honor ~/.gemini/cache/agy-fast/config.json swarmRules=off",
+      );
+
+      // 3. When an isolated T3 Code ACP profile injects GEMINI.md into its own cache state,
+      //    normal-shell config --swarm-rules off cleans up that isolated profile's tracked GEMINI.md too.
+      const t3Root = path.join(home, ".t3", "userdata", "providers", "antigravity", "t3clean01");
+      await fs.mkdir(path.join(t3Root, "antigravity-acp"), { recursive: true });
+      await fs.mkdir(path.join(t3Root, "config"), { recursive: true });
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--target", targetDir, "--swarm-rules", "on"],
+        { env: baseEnv, encoding: "utf8" },
+      );
+      const t3Sync = await syncWorkspaceSwarmRules({
+        workspaceDir: repoWs,
+        pluginDir: targetDir,
+        env: { ...baseEnv, GEMINI_HOME: t3Root },
+      });
+      assert.equal(t3Sync.status, "created");
+      assert.ok((await fs.stat(path.join(repoWs, "GEMINI.md"))).isFile());
+
+      const offFromMain = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "config", "--target", targetDir, "--swarm-rules", "off", "--json"],
+          { env: baseEnv, encoding: "utf8" },
+        ),
+      );
+      assert.match(offFromMain.swarmRulesCleanupNote, /1 deleted/);
+      await assert.rejects(() => fs.stat(path.join(repoWs, "GEMINI.md")));
+
+      // 4. Symlinked workspace inside a git repo must still detect tracked GEMINI.md and skip it
+      const monoRepo = path.join(tmp, "mono-repo");
+      const subApp = path.join(monoRepo, "packages", "app");
+      await fs.mkdir(subApp, { recursive: true });
+      initGitRepo(monoRepo);
+      await fs.writeFile(path.join(subApp, "GEMINI.md"), "# Tracked Team Rules\n", "utf8");
+      execFileSync("git", ["-C", monoRepo, "add", "packages/app/GEMINI.md"]);
+      execFileSync("git", ["-C", monoRepo, "commit", "-m", "track gemini"], {
+        env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@e" },
+      });
+      const wsSymlink = path.join(tmp, "app-link");
+      let symlinkCreated = false;
+      try {
+        await fs.symlink(subApp, wsSymlink, process.platform === "win32" ? "junction" : "dir");
+        symlinkCreated = true;
+      } catch {
+        // skip symlink assertion on restricted Windows environments
+      }
+      if (symlinkCreated) {
+        const symRes = await syncWorkspaceSwarmRules({
+          workspaceDir: wsSymlink,
+          pluginDir: targetDir,
+          env: makeEnv(tmp, { AGY_FAST_SWARM_RULES: "on" }),
+        });
+        assert.equal(symRes.status, "skipped-tracked");
+        assert.equal(gitStatusPorcelain(monoRepo), "");
+      }
+
+      // 5. If .git/info/exclude is a symlink (unwritable/refused), abort before creating untracked GEMINI.md
+      const blockedRepo = path.join(tmp, "blocked-exclude-repo");
+      await fs.mkdir(blockedRepo, { recursive: true });
+      initGitRepo(blockedRepo);
+      const blockedExclude = path.join(blockedRepo, ".git", "info", "exclude");
+      await fs.rm(blockedExclude, { force: true });
+      let excludeSymCreated = false;
+      try {
+        await fs.symlink(path.join(tmp, "outside-exclude"), blockedExclude, "file");
+        excludeSymCreated = true;
+      } catch {
+        // skip on restricted Windows
+      }
+      if (excludeSymCreated) {
+        const blockedRes = await syncWorkspaceSwarmRules({
+          workspaceDir: blockedRepo,
+          pluginDir: targetDir,
+          env: makeEnv(tmp, { AGY_FAST_SWARM_RULES: "on" }),
+        });
+        assert.equal(blockedRes.status, "error");
+        await assert.rejects(() => fs.stat(path.join(blockedRepo, "GEMINI.md")));
+        assert.equal(gitStatusPorcelain(blockedRepo), "");
+      }
+
+      // 6. Nested workspace with gitignore metacharacters escapes brackets in .git/info/exclude
+      const globRepo = path.join(tmp, "glob-repo");
+      const bracketApp = path.join(globRepo, "apps", "[tenant]");
+      await fs.mkdir(bracketApp, { recursive: true });
+      initGitRepo(globRepo);
+      const globRes = await syncWorkspaceSwarmRules({
+        workspaceDir: bracketApp,
+        pluginDir: targetDir,
+        env: makeEnv(tmp, { AGY_FAST_SWARM_RULES: "on" }),
+      });
+      assert.equal(globRes.status, "created");
+      assert.equal(gitStatusPorcelain(globRepo), "", "bracketed path GEMINI.md must stay git-excluded");
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

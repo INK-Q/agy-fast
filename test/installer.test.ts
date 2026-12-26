@@ -4699,4 +4699,83 @@ describe("installer", () => {
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
+
+  it("preserves lazy default on direct --target isolated ACP commands, avoids false acpEagerRisk under GEMINI_HOME, and warns on invalid AGY_FAST_TOOLS", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-acp-direct-target-"));
+    try {
+      const home = path.join(tmp, "home");
+      const t3Root = path.join(home, ".t3", "userdata", "providers", "antigravity", "direct01");
+      const t3PluginDir = path.join(t3Root, "config", "plugins", "agy-fast");
+      const customAcpHome = path.join(tmp, "gemini-acp-home");
+      await fs.mkdir(path.join(t3Root, "antigravity-acp"), { recursive: true });
+      await fs.mkdir(path.join(t3Root, "config"), { recursive: true });
+      await fs.mkdir(path.join(customAcpHome, "antigravity-acp"), { recursive: true });
+      await fs.mkdir(path.join(customAcpHome, "config"), { recursive: true });
+
+      const env = makeIsolatedEnv(home, { GEMINI_HOME: customAcpHome });
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable"], {
+        env,
+        encoding: "utf8",
+      });
+
+      // 1. Primary Desktop doctor under GEMINI_HOME=<isolated-lazy-acp> must NOT falsely report acpEagerRisk
+      const primaryDoc = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(primaryDoc.ok, true);
+      assert.equal(primaryDoc.toolLoading.acpEagerRisk, false);
+
+      // 2. Direct doctor / config / install --target <t3PluginDir> keeps lazy default (no mismatch, no overwrite to eager)
+      const directDoc = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--target", t3PluginDir, "--json"], {
+          env: makeIsolatedEnv(home),
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(directDoc.toolLoading.effective, "lazy");
+      assert.equal(directDoc.toolLoading.mismatch, false);
+      assert.equal(directDoc.toolLoading.acpEagerRisk, false);
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--profile", "readonly", "--target", t3PluginDir, "--quiet"],
+        { env: makeIsolatedEnv(home), encoding: "utf8" },
+      );
+      const t3McpAfterCfg = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(t3McpAfterCfg.mcpServers.fast.tools, undefined);
+      assert.ok(t3McpAfterCfg.mcpServers.fast.args.includes("--tools"));
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", t3PluginDir, "--no-enable", "--no-acp", "--quiet"],
+        { env: makeIsolatedEnv(home), encoding: "utf8" },
+      );
+      const t3McpAfterInstall = JSON.parse(
+        await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+      );
+      assert.equal(t3McpAfterInstall.mcpServers.fast.tools, undefined);
+
+      // 3. Invalid AGY_FAST_TOOLS surfaces a clear warning in doctor & config
+      const badToolsEnv = makeIsolatedEnv(home, { AGY_FAST_TOOLS: "not_a_real_tool" });
+      const badDocOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env: badToolsEnv,
+        encoding: "utf8",
+      });
+      assert.match(badDocOut, /Warning: AGY_FAST_TOOLS="not_a_real_tool" is invalid/);
+      const badCfgJson = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--json"], {
+          env: badToolsEnv,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(badCfgJson.invalidEnvOverrides?.tools?.value, "not_a_real_tool");
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

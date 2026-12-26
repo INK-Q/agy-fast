@@ -17,7 +17,7 @@ export function detectInstalledRulesProfile(content: string | null | undefined):
 }
 
 /**
- * Compact (~2.5 KB vs ~7.6 KB default) Antigravity plugin rules preset (`--rules-profile compact`).
+ * Compact (~2.5 KB vs ~8.3 KB default) Antigravity plugin rules preset (`--rules-profile compact`).
  * Drops duplicated Quick Schemas while preserving all core safety, anti-blind-read,
  * unique-target omit-bounds, image TTFT, corruption circuit-breaker, and Swarm CLI guardrails.
  */

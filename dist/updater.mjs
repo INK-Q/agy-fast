@@ -970,6 +970,7 @@ var UPDATER_OPTIONAL_FILES = [
   "assets/architecture-dark.svg",
   "assets/architecture-zh-light.svg",
   "assets/architecture-zh-dark.svg",
+  "assets/bottleneck-overview-zh.svg",
   "assets/sponsor-qoder-light.svg",
   "assets/sponsor-qoder-dark.svg",
   "README.md",
@@ -1605,7 +1606,17 @@ async function resolveUpdaterSettings(env = process.env) {
   const cfgTools = parseConfiguredTools(cfg.tools);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
   const tools = envToolProfile ? null : cfgTools;
-  const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
+  const inferredPresetProfile = (() => {
+    if (!tools) return null;
+    const key = [...new Set(tools)].sort().join(",");
+    for (const [presetName, presetTools] of Object.entries(TOOL_PROFILES)) {
+      if ([...presetTools].sort().join(",") === key) {
+        return presetName;
+      }
+    }
+    return null;
+  })();
+  const toolProfile = envToolProfile ?? inferredPresetProfile ?? cfgToolProfile ?? "full";
   const envRulesProfile = parseRulesProfile(env.AGY_FAST_RULES_PROFILE);
   const cfgRulesProfile = parseRulesProfile(cfg.rulesProfile);
   const rulesProfile = envRulesProfile ?? cfgRulesProfile ?? "default";
@@ -2092,6 +2103,7 @@ async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
   }
   toCopy.push("plugin.json");
   for (const rel of toCopy) {
+    await assertNoSymlinkUnderRoot(srcRoot, path3.join(srcRoot, rel));
     await assertNoSymlinkUnderRoot(dstRoot, path3.join(dstRoot, rel));
   }
   await fs2.mkdir(dstRoot, { recursive: true });
@@ -2202,6 +2214,19 @@ async function runPluginUpdate(opts) {
       installKind,
       message: "Auto-update is disabled."
     };
+  }
+  if (installKind === "copied") {
+    try {
+      await assertManagedCopiedPluginDir(pluginDir);
+    } catch (err) {
+      return {
+        status: "error",
+        currentVersion,
+        latestVersion: null,
+        installKind,
+        message: err instanceof Error ? err.message : String(err)
+      };
+    }
   }
   const lockToken = await acquireUpdateLock(paths.lockFile);
   if (!lockToken) {
@@ -2332,6 +2357,8 @@ async function runPluginUpdate(opts) {
       "core.autocrlf=false",
       "-c",
       "core.eol=lf",
+      "-c",
+      "core.symlinks=false",
       "clone",
       "--depth",
       "1",
@@ -2343,6 +2370,8 @@ async function runPluginUpdate(opts) {
       "core.autocrlf=false",
       "-c",
       "core.eol=lf",
+      "-c",
+      "core.symlinks=false",
       "clone",
       "--depth",
       "1",

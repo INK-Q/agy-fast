@@ -9,6 +9,7 @@ import {
   runQuickOutline,
   runReadSlices,
 } from "../src/tools/read-slices.js";
+import { splitSymbolShorthandSpec } from "../src/utils/symbol-shorthand.js";
 
 describe("read_slices", () => {
   let tmpDir: string;
@@ -4362,5 +4363,102 @@ describe("read_slices", () => {
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("handles C++ template specializations/requires/multi-arg return types, ObjC .h/unterminated/@end/generic categories, Makefile bounds/vpath, and anonymous ObjC shorthand", () => {
+    // 1. C++ template specializations, C++20 requires types, and multi-arg template return types
+    const cppTemplateDoc = [
+      "template <typename T>", // 1
+      "struct Serializer<std::vector<T>> {", // 2
+      "  void write() {}", // 3
+      "};", // 4
+      "", // 5
+      "template <typename T>", // 6
+      "struct Buf requires Copyable<T> {", // 7
+      "  int size() const { return 0; }", // 8
+      "};", // 9
+      "", // 10
+      "static std::pair<int, int>", // 11
+      "make_pair_fn(int a, int b) {", // 12
+      "  return {a, b};", // 13
+      "}", // 14
+    ].join("\n");
+    assert.deepEqual(
+      extractSymbols("serializer.hpp", cppTemplateDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "struct:Serializer:1-4:d0",
+        "method:write:3-3:d1",
+        "struct:Buf:6-9:d0",
+        "method:size:8-8:d1",
+        "function:make_pair_fn:11-14:d0",
+      ],
+    );
+
+    // 2. ObjC: unterminated method inside @implementation does not swallow sibling or overshoot @end,
+    //    `/* ... */ @end` closes container cleanly, lightweight generics preserve category name, and `.h` routes to ObjC.
+    const objcRobustDoc = [
+      "@interface Cache<KeyType, ObjectType> (Subscript)", // 1
+      "- (ObjectType)objectForKeyedSubscript:(KeyType)key;", // 2
+      "/* close */ @end", // 3
+      "", // 4
+      "@implementation Foo", // 5
+      "- (void)unfinishedMethod", // 6
+      "- (void)realMethod {", // 7
+      "  int x = 1;", // 8
+      "}", // 9
+      "- (void)macroBackedAtEnd", // 10
+      "@end", // 11
+      "", // 12
+      "static void helper_c_fn(void) {", // 13
+      "  int y = 2;", // 14
+      "}", // 15
+    ].join("\n");
+    assert.deepEqual(
+      extractSymbols("Cache.h", objcRobustDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "interface:Cache(Subscript):1-3:d0",
+        "method:-[objectForKeyedSubscript:]:2-2:d1",
+        "implementation:Foo:5-11:d0",
+        "method:-[unfinishedMethod]:6-6:d1",
+        "method:-[realMethod]:7-9:d1",
+        "method:-[macroBackedAtEnd]:10-10:d1",
+        "function:helper_c_fn:13-15:d0",
+      ],
+    );
+
+    // 3. Makefile: EOF backslash clamped to lines.length, unclosed define does not drop later targets, vpath skipped
+    assert.deepEqual(
+      extractSymbols("Makefile", "build: foo \\").map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}`),
+      ["target:build:1-1"],
+    );
+    const makeRobustDoc = [
+      "define BROKEN", // 1
+      "  echo hi", // 2
+      "vpath %.c src:include", // 3
+      "all:", // 4
+      "\techo ok", // 5
+    ].join("\n");
+    assert.deepEqual(
+      extractSymbols("Makefile", makeRobustDoc).map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}`),
+      ["macro:BROKEN:1-1", "target:all:4-5"],
+    );
+
+    // 4. Shorthand split preserves leading-colon anonymous ObjC selectors
+    assert.deepEqual(splitSymbolShorthandSpec("Foo.m#-[::]"), {
+      filePath: "Foo.m",
+      namesPart: "-[::]",
+    });
+    assert.deepEqual(splitSymbolShorthandSpec("Foo.m#-[::bar:]"), {
+      filePath: "Foo.m",
+      namesPart: "-[::bar:]",
+    });
+    assert.deepEqual(splitSymbolShorthandSpec("Foo.m#+[::]"), {
+      filePath: "Foo.m",
+      namesPart: "+[::]",
+    });
   });
 });

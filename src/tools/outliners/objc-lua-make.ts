@@ -128,19 +128,40 @@ function stripObjCHeaderLine(
   return { clean: out, semiIdx, braceIdx };
 }
 
+function updateParenDepth(clean: string, parenDepth: number): number {
+  let depth = parenDepth;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i]!;
+    if (ch === '"' || ch === "'") {
+      i++;
+      while (i < clean.length) {
+        if (clean[i] === "\\") i += 2;
+        else if (clean[i++] === ch) break;
+      }
+      i--;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")" && depth > 0) depth--;
+  }
+  return depth;
+}
+
 function collectObjCMethodHeader(
   lines: string[],
   startIdx: number,
   declOnly: boolean,
-): { selector: string; headerEndLine: number } | null {
+): { selector: string; headerEndLine: number; sawBrace: boolean } | null {
   const parts: string[] = [];
   const lim = Math.min(lines.length, startIdx + 40);
   const cmtState = { inBlockComment: false };
   let headerEndLine = startIdx + 1;
+  let parenDepth = 0;
+  let sawBrace = false;
   for (let i = startIdx; i < lim; i++) {
-    if (i > startIdx && !cmtState.inBlockComment) {
+    if (i > startIdx && !cmtState.inBlockComment && parenDepth === 0) {
       const rawTrim = lines[i]!.trimStart();
-      if (/^@end\b/.test(rawTrim) || (declOnly && /^[-+]\s*(?:\(|[A-Za-z_])/.test(rawTrim))) {
+      if (/^@end\b/.test(rawTrim) || /^[-+]\s*(?:\(|[A-Za-z_])/.test(rawTrim)) {
         break;
       }
     }
@@ -155,13 +176,15 @@ function collectObjCMethodHeader(
       if (declOnly) return null;
       parts.push(clean.slice(0, braceIdx));
       headerEndLine = i + 1;
+      sawBrace = true;
       break;
     }
     parts.push(clean);
+    parenDepth = updateParenDepth(clean, parenDepth);
     if (clean.trim()) headerEndLine = i + 1;
   }
   const selector = parseObjCSelector(parts.join(" "));
-  return selector ? { selector, headerEndLine } : null;
+  return selector ? { selector, headerEndLine, sawBrace } : null;
 }
 
 export function extractObjCSymbols(lines: string[]): SymbolEntry[] {
@@ -169,7 +192,7 @@ export function extractObjCSymbols(lines: string[]): SymbolEntry[] {
   const spans: Array<[number, number]> = [];
   const st: ScanState = { inBlockComment: false, templateExprStack: [], inBacktick: false };
   const containerRe =
-    /^\s*@(interface|implementation|protocol)\s+([A-Za-z_]\w*)(?:\s*\(\s*([A-Za-z_]\w*)?\s*\))?/;
+    /^\s*@(interface|implementation|protocol)\s+([A-Za-z_]\w*)(?:\s*<[^>;{}]*>)?(?:\s*\(\s*([A-Za-z_]\w*)?\s*\))?/;
   let active: { entry: SymbolEntry; declOnly: boolean; braces: number; skipTo: number } | null = null;
   let preprocCont = false;
 
@@ -180,10 +203,11 @@ export function extractObjCSymbols(lines: string[]): SymbolEntry[] {
       preprocCont = line.trimEnd().endsWith("\\");
       continue;
     }
-    const wasComment = st.inBlockComment;
+    const lineCmtState = { inBlockComment: st.inBlockComment };
+    const { clean } = stripObjCHeaderLine(line, lineCmtState);
     const scan = scanBracesOnLine(line, st, "c");
-    const trimmed = line.replace(/\/\/.*$/, "").trim();
-    if (wasComment || !trimmed || trimmed.startsWith("/*")) continue;
+    const trimmed = clean.trim();
+    if (!trimmed) continue;
 
     if (active && /^@end\b/.test(trimmed)) {
       active.entry.endLine = ln;
@@ -217,7 +241,10 @@ export function extractObjCSymbols(lines: string[]): SymbolEntry[] {
     if (active.braces === 0 && /^[-+]\s*(?:\(|[A-Za-z_])/.test(trimmed)) {
       const hdr = collectObjCMethodHeader(lines, i, active.declOnly);
       if (hdr) {
-        const endLine = active.declOnly ? hdr.headerEndLine : findBraceBlockEnd(lines, i, "c");
+        const endLine =
+          active.declOnly || !hdr.sawBrace
+            ? hdr.headerEndLine
+            : findBraceBlockEnd(lines, i, "c");
         syms.push({ kind: "method", name: hdr.selector, startLine: ln, endLine, depth: 1 });
         active.skipTo = endLine;
         continue;
@@ -390,7 +417,12 @@ export function extractMakefileSymbols(lines: string[]): SymbolEntry[] {
       let j = i + 1;
       while (j < lines.length && !/^\s*endef\b/.test(lines[j]!)) j++;
       symbols.push({ kind: "macro", name: dm[1], startLine: i + 1, endLine: j < lines.length ? j + 1 : i + 1, depth: 0 });
-      i = j < lines.length ? j + 1 : j;
+      i = j < lines.length ? j + 1 : i + 1;
+      continue;
+    }
+    if (/^(?:vpath|-?s?include)\s/.test(trimmed)) {
+      while (i < lines.length && lines[i]!.trimEnd().endsWith("\\")) i++;
+      i++;
       continue;
     }
     if (assignRe.test(line)) {
@@ -414,11 +446,11 @@ export function extractMakefileSymbols(lines: string[]): SymbolEntry[] {
             continue;
           }
           const startLine = i + 1;
-          let endLine = ++j;
+          let endLine = Math.min(lines.length, ++j);
           while (j < lines.length) {
             if (lines[j]!.startsWith("\t")) {
               while (j + 1 < lines.length && lines[j]!.trimEnd().endsWith("\\")) j++;
-              endLine = ++j;
+              endLine = Math.min(lines.length, ++j);
               continue;
             }
             const next = skipBlankOrHash(j);

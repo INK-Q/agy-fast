@@ -667,4 +667,27 @@ describe("snapshot nested rules index", () => {
       assert.doesNotMatch(rulesLine, /symdir\//);
     });
   });
+
+  it("deduplicates case-variant suggestions on case-insensitive filesystems and prefers canonical casing", async () => {
+    if (process.platform !== "darwin" && process.platform !== "win32") return;
+    await withTempDir(async (dir) => {
+      await fs.mkdir(path.join(dir, "src", "utils"), { recursive: true });
+      await fs.writeFile(path.join(dir, "src", "utils", "host-compat.ts"), "export const x = 1;\n");
+      await fs.writeFile(path.join(dir, "src", "mcp-server.ts"), "export const y = 2;\n");
+
+      const suggestions1 = await suggestSimilarPaths(
+        path.join(dir, "SRC", "UTILS", "compat.ts"),
+        dir,
+      );
+      const lowerSet1 = new Set(suggestions1.map((s) => s.toLowerCase()));
+      assert.equal(lowerSet1.size, suggestions1.length, `duplicate case variants: ${suggestions1.join(", ")}`);
+      assert.ok(suggestions1.includes("src/utils/host-compat.ts"), `expected canonical casing, got: ${suggestions1.join(", ")}`);
+
+      const suggestions2 = await suggestSimilarPaths(
+        path.join(dir, "SRC", "mcp-serve.ts"),
+        dir,
+      );
+      assert.ok(suggestions2.includes("src/mcp-server.ts"), `expected canonical src/mcp-server.ts, got: ${suggestions2.join(", ")}`);
+    });
+  });
 });

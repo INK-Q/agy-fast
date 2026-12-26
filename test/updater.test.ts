@@ -59,6 +59,7 @@ describe("updater optional files", () => {
     const installSrc = await fs.readFile(INSTALL_SCRIPT, "utf8");
     for (const rel of [
       "docs/TERMUX.md",
+      "assets/bottleneck-overview-zh.svg",
       "assets/sponsor-qoder-light.svg",
       "assets/sponsor-qoder-dark.svg",
     ] as const) {
@@ -2618,5 +2619,60 @@ rl.on("line", (line) => {
       assert.match(noopOut, /already up to date/);
       assert.doesNotMatch(noopOut, /Synced T3 Code ACP/);
     }
+
+    // 3. Cross-PR (#254 + #257): isolated ACP auto-update with persisted custom tools preserves
+    //    BOTH lazy mode (no mcpServers.fast.tools) AND --tools args, and infers preset toolProfile.
+    const cfgDir = path.join(acpHome, ".gemini", "cache", "agy-fast");
+    await fs.mkdir(cfgDir, { recursive: true });
+    await fs.writeFile(
+      path.join(cfgDir, "config.json"),
+      `${JSON.stringify({ tools: ["batch_search", "quick_outline", "read_slices"] }, null, 2)}\n`,
+      "utf8",
+    );
+    const resolvedSettings = await resolveUpdaterSettings(env);
+    assert.equal(resolvedSettings.toolProfile, "readonly");
+    assert.deepEqual(resolvedSettings.tools, ["batch_search", "quick_outline", "read_slices"]);
+
+    await copyRuntimeFixture(t3PluginDir, "0.2.0", "t3-custom-0.2.0");
+    const customIsoRes = await runPluginUpdate({
+      pluginDir: t3PluginDir,
+      repoUrl: originRepoUrl,
+      env,
+    });
+    assert.equal(customIsoRes.status, "updated");
+    const customT3Mcp = JSON.parse(
+      await fs.readFile(path.join(t3PluginDir, "mcp_config.json"), "utf8"),
+    );
+    assert.equal(customT3Mcp.mcpServers.fast.tools, undefined);
+    const toolsIdx = customT3Mcp.mcpServers.fast.args.indexOf("--tools");
+    assert.ok(toolsIdx >= 0);
+    assert.equal(customT3Mcp.mcpServers.fast.args[toolsIdx + 1], "batch_search,quick_outline,read_slices");
+
+    // 4. Unmanaged / foreign-plugin directories fail early even on --check or higher foreign version
+    const unmanagedCheckDir = path.join(rootTmp, "unmanaged-check-only");
+    await fs.mkdir(unmanagedCheckDir, { recursive: true });
+    const unmanagedCheckRes = await runPluginUpdate({
+      pluginDir: unmanagedCheckDir,
+      repoUrl: originRepoUrl,
+      checkOnly: true,
+      env,
+    });
+    assert.equal(unmanagedCheckRes.status, "error");
+    assert.match(unmanagedCheckRes.message, /unmanaged|plugin\.json/i);
+
+    const highForeignDir = path.join(rootTmp, "high-foreign-plugin");
+    await fs.mkdir(highForeignDir, { recursive: true });
+    await fs.writeFile(
+      path.join(highForeignDir, "plugin.json"),
+      JSON.stringify({ name: "other-plugin", version: "9.9.9" }),
+      "utf8",
+    );
+    const highForeignRes = await runPluginUpdate({
+      pluginDir: highForeignDir,
+      repoUrl: originRepoUrl,
+      env,
+    });
+    assert.equal(highForeignRes.status, "error");
+    assert.match(highForeignRes.message, /unmanaged|agy-fast/i);
   });
 });
