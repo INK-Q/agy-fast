@@ -25610,7 +25610,7 @@ function readSavedEditsFormatSync(env = process.env) {
 }
 
 // src/mcp-server-core.ts
-var SERVER_VERSION = "0.4.0";
+var SERVER_VERSION = "0.4.1";
 var DEFAULT_PLUGIN_ROOT = path17.resolve(
   path17.dirname(fileURLToPath2(import.meta.url)),
   ".."

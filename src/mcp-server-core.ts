@@ -26,7 +26,7 @@ import {
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
 import { detectPluginInstallDir } from "./utils/session-workspace.js";
 
-const SERVER_VERSION = "0.4.0";
+const SERVER_VERSION = "0.4.1";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
