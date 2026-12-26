@@ -970,6 +970,8 @@ export async function runReadSlices(
   const CONTAINER_SYMBOL_KINDS = new Set([
     "class",
     "interface",
+    "implementation",
+    "protocol",
     "struct",
     "impl",
     "trait",
@@ -1004,8 +1006,10 @@ export async function runReadSlices(
             sym: SymbolEntry;
             qualifiedName: string;
             immediateName: string;
+            baseImmediateName: string;
             qualifiedNorm: string;
             immediateNorm: string;
+            baseImmediateNorm: string;
             rawNorm: string;
           }> = [];
           const containerStack: Array<{ name: string; endLine: number; depth: number }> = [];
@@ -1021,6 +1025,7 @@ export async function runReadSlices(
               containerStack.length > 0
                 ? containerStack[containerStack.length - 1]!.name
                 : "";
+            const baseImmediateParent = immediateParent.replace(/\([^()]*\)$/, "").trim();
             const fullChain = containerStack.map((c) => c.name).join(".");
             const alreadyPrefixed =
               immediateParent.length > 0 &&
@@ -1036,12 +1041,19 @@ export async function runReadSlices(
               : immediateParent
                 ? `${immediateParent}.${sym.name}`
                 : sym.name;
+            const baseImmediateName = alreadyPrefixed
+              ? sym.name
+              : baseImmediateParent
+                ? `${baseImmediateParent}.${sym.name}`
+                : sym.name;
             qualified.push({
               sym,
               qualifiedName,
               immediateName,
+              baseImmediateName,
               qualifiedNorm: normalizeQualifiedSep(qualifiedName),
               immediateNorm: normalizeQualifiedSep(immediateName),
+              baseImmediateNorm: normalizeQualifiedSep(baseImmediateName),
               rawNorm: normalizeQualifiedSep(sym.name),
             });
             if (CONTAINER_SYMBOL_KINDS.has(sym.kind)) {
@@ -1067,9 +1079,11 @@ export async function runReadSlices(
               (item) =>
                 item.qualifiedName === q ||
                 item.immediateName === q ||
+                item.baseImmediateName === q ||
                 item.sym.name === q ||
                 item.qualifiedNorm === qNorm ||
                 item.immediateNorm === qNorm ||
+                item.baseImmediateNorm === qNorm ||
                 item.rawNorm === qNorm,
             );
             if (hits.length === 0) {
@@ -1077,9 +1091,11 @@ export async function runReadSlices(
                 (item) =>
                   item.qualifiedName.toLowerCase() === qLower ||
                   item.immediateName.toLowerCase() === qLower ||
+                  item.baseImmediateName.toLowerCase() === qLower ||
                   item.sym.name.toLowerCase() === qLower ||
                   item.qualifiedNorm.toLowerCase() === qNormLower ||
                   item.immediateNorm.toLowerCase() === qNormLower ||
+                  item.baseImmediateNorm.toLowerCase() === qNormLower ||
                   item.rawNorm.toLowerCase() === qNormLower,
               );
             }

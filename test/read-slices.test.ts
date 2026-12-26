@@ -4235,4 +4235,132 @@ describe("read_slices", () => {
     extractSymbols("Makefile", `${"a ".repeat(10000)}:\n\t@true`);
     assert.ok(performance.now() - t0 < 250, "ObjC/Lua/Makefile outliners stayed linear-time");
   });
+
+  it("handles ObjC parameter/Swift-name attributes & declaration bounds, Lua loop-header closures, Makefile double-colon/multiline recipes, and qualified read_slices lookups", async () => {
+    // 1. Objective-C: __unused / constant-sized array params, NS_SWIFT_NAME(foo(bar:)), comment/string semicolons in header,
+    //    and trailing macro after declaration `;` before @end must not corrupt selectors or swallow @implementation.
+    const objcEdgeDoc = [
+      "@interface AppController ()", // 1
+      "- (void)legacyReload; NS_ASSUME_NONNULL_END", // 2 (trailing token after `;` must stay at L2, never scan into @implementation)
+      "- (void)configureItem:(id)item", // 3
+      "    NS_SWIFT_NAME(configure(item:with:));", // 4 (colons inside NS_SWIFT_NAME(...) must not pollute selector)
+      "@end", // 5
+      "@implementation AppController", // 6
+      "- (BOOL)application:(id)app __unused", // 7
+      "    openBytes:(const char)buf[MAX_LEN] /* note; semicolon in block comment */", // 8
+      "    options:(id)opts {", // 9
+      "  return YES;", // 10
+      "}", // 11
+      "- (int)add:(int)a :(int)b {", // 12
+      "  return a + b;", // 13
+      "}", // 14
+      "@end", // 15
+      "@implementation OtherController (Helpers)", // 16
+      "- (int)add:(int)a :(int)b {", // 17
+      "  return a - b;", // 18
+      "}", // 19
+      "@end", // 20
+    ].join("\n");
+
+    assert.deepEqual(
+      extractSymbols("AppController.m", objcEdgeDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "interface:AppController:1-5:d0",
+        "method:-[legacyReload]:2-2:d1",
+        "method:-[configureItem:]:3-4:d1",
+        "implementation:AppController:6-15:d0",
+        "method:-[application:openBytes:options:]:7-11:d1",
+        "method:-[add::]:12-14:d1",
+        "implementation:OtherController(Helpers):16-20:d0",
+        "method:-[add::]:17-19:d1",
+      ],
+    );
+
+    // 2. Lua: closure with inner `for ... do ... end` inside an outer `for`/`while` header must not
+    //    clobber outer `awaitDo` or corrupt outer function endLine / subsequent top-level depths.
+    const luaEdgeDoc = [
+      "function M.outer(rows)", // 1
+      "  for row in filter(rows, function(r)", // 2
+      "    for _, v in ipairs(r) do", // 3
+      "      if v > 0 then return true end", // 4
+      "    end", // 5
+      "    return false", // 6
+      "  end) do", // 7
+      "    consume(row)", // 8
+      "  end", // 9
+      "  return true", // 10
+      "end", // 11
+      "function M.after()", // 12
+      "  return 42", // 13
+      "end", // 14
+    ].join("\n");
+
+    assert.deepEqual(
+      extractSymbols("filter.lua", luaEdgeDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "function:M.outer:1-11:d0",
+        "function:M.after:12-14:d0",
+      ],
+    );
+
+    // 3. Makefile: POSIX `::=` / `:::=` assignments skipped, double-colon rules `clean::` outlined,
+    //    and backslash-continued multiline recipe lines indented with spaces included in target span.
+    const makeEdgeDoc = [
+      "POSIX_VAR ::= one", // 1
+      "POSIX24_VAR :::= two", // 2
+      "bundle: src/index.ts", // 3
+      "\tesbuild src/index.ts \\", // 4
+      "    --bundle \\", // 5
+      "    --outfile=dist/out.js", // 6
+      "", // 7
+      "clean::", // 8
+      "\trm -rf dist \\", // 9
+      "    .cache", // 10
+    ].join("\n");
+
+    assert.deepEqual(
+      extractSymbols("Makefile", makeEdgeDoc).map(
+        (s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}`,
+      ),
+      [
+        "target:bundle:3-6:d0",
+        "target:clean:8-10:d0",
+      ],
+    );
+
+    // 4. End-to-end read_slices symbol resolution for ObjC @implementation / category / `#` anonymous-colon selectors & Makefile targets
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-objc-make-slice-"));
+    try {
+      await fs.writeFile(path.join(tmp, "AppController.m"), objcEdgeDoc, "utf8");
+      await fs.writeFile(path.join(tmp, "Makefile"), makeEdgeDoc, "utf8");
+
+      const sliceRes = await runReadSlices({
+        cwd: tmp,
+        symbols: [
+          "AppController.m::AppController.-[add::]",
+          "AppController.m::OtherController.-[add::]",
+          "AppController.m::OtherController(Helpers).-[add::]",
+          "AppController.m#-[legacyReload]",
+          "AppController.m#-[add::]",
+          "Makefile::bundle,clean",
+        ],
+      });
+      assert.equal(sliceRes.isError, false);
+      assert.equal(sliceRes.allSectionsFailed, false);
+      assert.match(sliceRes.text, /\[method\] AppController\.-\[add::\] L12-L14/);
+      assert.match(sliceRes.text, /return a \+ b;/);
+      assert.match(sliceRes.text, /\[method\] OtherController\(Helpers\)\.-\[add::\] L17-L19/);
+      assert.match(sliceRes.text, /return a - b;/);
+      assert.match(sliceRes.text, /\[method\] AppController\.-\[legacyReload\] L2-L2/);
+      assert.match(sliceRes.text, /\[target\] bundle L3-L6/);
+      assert.match(sliceRes.text, /--outfile=dist\/out\.js/);
+      assert.match(sliceRes.text, /\[target\] clean L8-L10/);
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
 });
