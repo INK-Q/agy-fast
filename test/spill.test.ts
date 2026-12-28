@@ -81,6 +81,38 @@ async function withIsolatedSpillEnv<T>(
 }
 
 describe("spill-on-overflow (Issue #80)", () => {
+  it("distinguishes incomplete process capture from inline folding in run_checks", async () => {
+    await withIsolatedSpillEnv(async ({ rootDir, cacheDir }) => {
+      const file = path.join(rootDir, "large.mjs");
+      await fsp.writeFile(file, [
+        "const stream = process.argv[2] === 'fail' ? process.stderr : process.stdout;",
+        "stream.write('ok\\n'.repeat(350000));",
+        "stream.write('AFTER_CAPTURE_LIMIT\\n');",
+        "if (stream === process.stderr) process.exitCode = 7;",
+      ].join("\n"));
+      const command = `${nodeBin} ${JSON.stringify(file)}`;
+      const full = await runChecks({
+        outputMode: "full",
+        commands: [{ command: `${command} fail` }],
+      });
+      assert.match(full.text, /FAIL \(exit 7\)/);
+      assert.match(full.text, /capture truncated/);
+      assert.match(full.text, /Partial output saved:/);
+      assert.doesNotMatch(full.text, /Full output saved:/);
+      const files = await listSpillFiles(cacheDir);
+      assert.equal(files.length, 1);
+      const raw = await fsp.readFile(path.join(cacheDir, "spills", files[0]!), "utf8");
+      assert.match(raw, /capture truncated/);
+      assert.doesNotMatch(raw, /AFTER_CAPTURE_LIMIT/);
+
+      process.env.AGY_FAST_SPILL = "0";
+      const compact = await runChecks({ commands: [{ command }], maxChars: 500 });
+      assert.match(compact.text, /1\/1 passed/);
+      assert.match(compact.text, /capture truncated/);
+      assert.ok(compact.text.length <= 500);
+    });
+  });
+
   it("spills at most 1 full file for run_checks in compact and full modes (ASCII + multibyte) and skips when not truncated", async () => {
     await withIsolatedSpillEnv(async ({ rootDir, cacheDir }) => {
       // Write fixture scripts to disk so Windows cmd.exe never mangles quotes, escapes, or UTF-8 CJK/emoji
@@ -591,6 +623,7 @@ describe("spill-on-overflow (Issue #80)", () => {
       });
       assert.ok(writtenBig);
       assert.equal(writtenBig.capped, true);
+      assert.match(writtenBig.footer, /Partial output saved:/);
       assert.equal(path.dirname(writtenBig.filePath), path.join(cacheDir, "spills"));
       const diskBytes = fs.statSync(writtenBig.filePath).size;
       assert.ok(diskBytes <= SPILL_MAX_FILE_BYTES, `disk file exceeded 2 MiB: ${diskBytes}`);

@@ -6851,9 +6851,9 @@ function formatSpillByteSize(bytes) {
   if (safe < 1024 * 1024) return `${(safe / 1024).toFixed(1)} KB`;
   return `${(safe / (1024 * 1024)).toFixed(2)} MB`;
 }
-function formatSpillFooter(filePath, byteLength) {
+function formatSpillFooter(filePath, byteLength, partial = false) {
   return `
-... [Full output saved: ${filePath} (${formatSpillByteSize(byteLength)}); inspect with read_file(StartLine, EndLine) or batch_search]`;
+... [${partial ? "Partial" : "Full"} output saved: ${filePath} (${formatSpillByteSize(byteLength)}); inspect with read_file(StartLine, EndLine) or batch_search]`;
 }
 function capSpillContent(rawContent, maxBytes = SPILL_MAX_FILE_BYTES) {
   const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.trunc(maxBytes) : SPILL_MAX_FILE_BYTES;
@@ -7158,7 +7158,8 @@ function reserveSpill(options) {
   const initialRandomHex = crypto.randomBytes(6).toString("hex");
   const candidateName = buildSpillFileName(options.tool, nowMs, initialRandomHex);
   const candidatePath = path7.join(paths.spillDir, candidateName);
-  const candidateFooter = formatSpillFooter(candidatePath, capped.bytes);
+  const partial = capped.capped || options.partial;
+  const candidateFooter = formatSpillFooter(candidatePath, capped.bytes, partial);
   const footerChars = candidateFooter.length;
   const footerBytes = Buffer.byteLength(candidateFooter, "utf8");
   const minBodyChars = Math.max(
@@ -7193,7 +7194,7 @@ function reserveSpill(options) {
         );
         if (!writtenName) return null;
         rotateSpillFiles(realSpillDir, writtenName, nowMs);
-        return formatSpillFooter(path7.join(paths.spillDir, writtenName), capped.bytes);
+        return formatSpillFooter(path7.join(paths.spillDir, writtenName), capped.bytes, partial);
       } catch {
         return null;
       }
@@ -22388,7 +22389,10 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
       `${notRunCount} not run (call time budget of ${Math.round(safeBudgetMs / 1e3)}s used up; run them in another call)`
     );
   }
-  const summaryHeader = `Checks: ${counts.join(", ")} (wall: ${wallMs}ms)`;
+  const truncatedCommands = outcomes.filter(({ result }) => result?.truncated).map(({ spec }) => spec.index + 1);
+  const captureNote = truncatedCommands.length ? `
+[Output capture truncated for command(s) ${truncatedCommands.join(", ")}. Filter at source or inspect the original log.]` : "";
+  const summaryHeader = `Checks: ${counts.join(", ")} (wall: ${wallMs}ms)${captureNote}`;
   const separator = "\n\n";
   const capCmdDisplay = (cmd, maxCmdChars, maxCmdBytes) => {
     if (cmd.length <= maxCmdChars && Buffer.byteLength(cmd, "utf8") <= maxCmdBytes) {
@@ -23039,6 +23043,7 @@ ${hydrated}`;
     const reservation = reserveSpill({
       tool: "run_checks",
       rawContent: spillContent,
+      partial: truncatedCommands.length > 0,
       totalMaxChars: maxChars,
       totalMaxBytes: maxBytes,
       availableBodyChars: initial.bodyBudget,

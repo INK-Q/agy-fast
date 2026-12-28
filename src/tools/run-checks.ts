@@ -504,7 +504,13 @@ export async function runChecks(
       `${notRunCount} not run (call time budget of ${Math.round(safeBudgetMs / 1000)}s used up; run them in another call)`,
     );
   }
-  const summaryHeader = `Checks: ${counts.join(", ")} (wall: ${wallMs}ms)`;
+  const truncatedCommands = outcomes
+    .filter(({ result }) => result?.truncated)
+    .map(({ spec }) => spec.index + 1);
+  const captureNote = truncatedCommands.length
+    ? `\n[Output capture truncated for command(s) ${truncatedCommands.join(", ")}. Filter at source or inspect the original log.]`
+    : "";
+  const summaryHeader = `Checks: ${counts.join(", ")} (wall: ${wallMs}ms)${captureNote}`;
 
   const separator = "\n\n";
   const capCmdDisplay = (cmd: string, maxCmdChars: number, maxCmdBytes: number): string => {
@@ -1362,6 +1368,7 @@ export async function runChecks(
     const reservation = reserveSpill({
       tool: "run_checks",
       rawContent: spillContent,
+      partial: truncatedCommands.length > 0,
       totalMaxChars: maxChars,
       totalMaxBytes: maxBytes,
       availableBodyChars: initial.bodyBudget,
