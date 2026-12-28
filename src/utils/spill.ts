@@ -145,8 +145,8 @@ export function formatSpillByteSize(bytes: number): string {
   return `${(safe / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function formatSpillFooter(filePath: string, byteLength: number): string {
-  return `\n... [Full output saved: ${filePath} (${formatSpillByteSize(byteLength)}); inspect with read_file(StartLine, EndLine) or batch_search]`;
+export function formatSpillFooter(filePath: string, byteLength: number, partial = false): string {
+  return `\n... [${partial ? "Partial" : "Full"} output saved: ${filePath} (${formatSpillByteSize(byteLength)}); inspect with read_file(StartLine, EndLine) or batch_search]`;
 }
 
 export interface CappedSpillPayload {
@@ -534,6 +534,7 @@ function writeExclusiveSpillFile(
 export interface ReserveSpillOptions {
   tool: SpillToolName;
   rawContent: string;
+  partial?: boolean;
   totalMaxChars: number;
   totalMaxBytes: number;
   availableBodyChars: number;
@@ -574,7 +575,8 @@ export function reserveSpill(options: ReserveSpillOptions): SpillReservation | n
   const initialRandomHex = crypto.randomBytes(6).toString("hex");
   const candidateName = buildSpillFileName(options.tool, nowMs, initialRandomHex);
   const candidatePath = path.join(paths.spillDir, candidateName);
-  const candidateFooter = formatSpillFooter(candidatePath, capped.bytes);
+  const partial = capped.capped || options.partial;
+  const candidateFooter = formatSpillFooter(candidatePath, capped.bytes, partial);
   const footerChars = candidateFooter.length;
   const footerBytes = Buffer.byteLength(candidateFooter, "utf8");
 
@@ -619,7 +621,7 @@ export function reserveSpill(options: ReserveSpillOptions): SpillReservation | n
         if (!writtenName) return null;
 
         rotateSpillFiles(realSpillDir, writtenName, nowMs);
-        return formatSpillFooter(path.join(paths.spillDir, writtenName), capped.bytes);
+        return formatSpillFooter(path.join(paths.spillDir, writtenName), capped.bytes, partial);
       } catch {
         return null;
       }
@@ -690,7 +692,7 @@ export function writeSpillFile(options: WriteSpillOptions): WriteSpillResult | n
       bytes: capped.bytes,
       originalBytes: capped.originalBytes,
       capped: capped.capped,
-      footer: formatSpillFooter(filePath, capped.bytes),
+      footer: formatSpillFooter(filePath, capped.bytes, capped.capped),
     };
   } catch {
     return null;
