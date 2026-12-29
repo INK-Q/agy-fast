@@ -2457,6 +2457,27 @@ async function runGitQuery(
 }
 
 const MAX_SEARCH_LINE_CHARS = 240;
+export const OVERFLOW_LINE_MAX_CHARS = 160;
+
+const OVERFLOW_PRESERVE_HEADER_RE =
+  /^(?:## Query |diff --git |index [0-9a-f]|--- |\+\+\+ |@@ |\.\.\. \[)/;
+
+export function compactOverflowTextSection(
+  text: string,
+  maxLineChars = OVERFLOW_LINE_MAX_CHARS,
+): string {
+  const cap = Math.max(24, Math.trunc(maxLineChars));
+  const lines = text.split("\n");
+  let changed = false;
+  const out = lines.map((line) => {
+    if (line.length <= cap || OVERFLOW_PRESERVE_HEADER_RE.test(line)) {
+      return line;
+    }
+    changed = true;
+    return `${sliceSafeChars(line, cap - 3)}...`;
+  });
+  return changed ? out.join("\n") : text;
+}
 
 function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;
@@ -2632,6 +2653,7 @@ function formatBudgetedContentSection(params: {
   contextLines: number;
   charBudget: number;
   byteBudget: number;
+  maxLineChars?: number;
 }): string | null {
   const {
     header,
@@ -2641,6 +2663,7 @@ function formatBudgetedContentSection(params: {
     contextLines,
     charBudget,
     byteBudget,
+    maxLineChars = MAX_SEARCH_LINE_CHARS,
   } = params;
 
   const headerCost = measureCost(header);
@@ -2656,7 +2679,7 @@ function formatBudgetedContentSection(params: {
     let firstMatchLine: SearchLine | undefined;
     for (const l of fm.lines) {
       const sep = l.isMatch ? ":" : "-";
-      const formatted = `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
+      const formatted = `  ${l.lineNumber}${sep} ${formatLineSnippet(l, maxLineChars)}`;
       const entry: BudgetedLineEntry = {
         lineNumber: l.lineNumber,
         isMatch: l.isMatch,
@@ -3830,7 +3853,7 @@ export async function runBatchSearch(
           return ex.customFit(charBudget, byteBudget) ?? ex.text;
         }
         if (!ex.contentResult) {
-          return ex.text;
+          return compactOverflowTextSection(ex.text, OVERFLOW_LINE_MAX_CHARS);
         }
         const permNote = ex.contentResult.permissionDenied ? PERMISSION_DENIED_WARNING : "";
         const permNoteBytes = permNote ? Buffer.byteLength(permNote, "utf8") : 0;
@@ -3845,6 +3868,7 @@ export async function runBatchSearch(
           contextLines: ex.contentResult.contextLines,
           charBudget: reservePerm ? charBudget - permNote.length : charBudget,
           byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget,
+          maxLineChars: OVERFLOW_LINE_MAX_CHARS,
         });
         if (budgeted !== null) return reservePerm ? `${budgeted}${permNote}` : budgeted;
         if (ex.contentResult.contextLines > 0) {

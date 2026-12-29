@@ -6,10 +6,12 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
   classifyRgExit2Stderr,
+  compactOverflowTextSection,
   DEFAULT_LOCKFILE_EXCLUDES,
   DEFAULT_MINIFIED_EXCLUDES,
   DEFAULT_SOURCEMAP_EXCLUDES,
   MAX_CONTEXT_LINES,
+  OVERFLOW_LINE_MAX_CHARS,
   parseSearchEngineMode,
   patternTargetsHiddenPath,
   runBatchSearch,
@@ -3954,6 +3956,67 @@ describe("batch_search", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("applies overflow-only 160-char line compaction on overflowing search and git diff sections while leaving normal queries intact", async () => {
+    const longProse = `+${"A".repeat(400)} FINAL_SENTENCE`;
+    const sampleDiff = [
+      "## Query 1 [git] diff HEAD -- brief.md",
+      "diff --git a/very/long/path/that/must/stay/intact/brief.md b/very/long/path/that/must/stay/intact/brief.md",
+      "--- a/brief.md",
+      "+++ b/brief.md",
+      "@@ -1,2 +1,2 @@ section heading that stays intact",
+      longProse,
+    ].join("\n");
+    const compactedDiff = compactOverflowTextSection(sampleDiff, OVERFLOW_LINE_MAX_CHARS);
+    const diffLines = compactedDiff.split("\n");
+    assert.equal(diffLines[0], "## Query 1 [git] diff HEAD -- brief.md");
+    assert.match(diffLines[1]!, /^diff --git /);
+    assert.match(diffLines[4]!, /^@@ -1,2 \+1,2 @@/);
+    assert.equal(diffLines[5]!.length, OVERFLOW_LINE_MAX_CHARS);
+    assert.ok(diffLines[5]!.endsWith("..."));
+
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-overflow-cap-"));
+    const prevSpill = process.env.AGY_FAST_SPILL;
+    process.env.AGY_FAST_SPILL = "off";
+    try {
+      const longPad = "p".repeat(190);
+      const singleLine = `const single = "OVERFLOW_CAP_NEEDLE" + "${longPad}";`;
+      await fs.writeFile(path.join(dir, "single.ts"), `${singleLine}\n`, "utf8");
+
+      const nonOverflow = await runBatchSearch({
+        cwd: dir,
+        queries: [{ type: "text", pattern: "OVERFLOW_CAP_NEEDLE", path: "single.ts" }],
+      });
+      assert.equal(nonOverflow.isError, false);
+      assert.ok(
+        nonOverflow.text.includes(longPad),
+        "Non-overflowing query must preserve full 220-char line untouched",
+      );
+
+      const manyLong = Array.from(
+        { length: 30 },
+        (_, i) => `const hit_${String(i).padStart(2, "0")} = "OVERFLOW_CAP_MULTI" + "${"q".repeat(195)}";`,
+      ).join("\n");
+      await fs.writeFile(path.join(dir, "many.ts"), `${manyLong}\n`, "utf8");
+
+      const overflowRes = await runBatchSearch({
+        cwd: dir,
+        maxChars: 2600,
+        queries: [{ type: "text", pattern: "OVERFLOW_CAP_MULTI", path: "many.ts", maxResults: 30 }],
+      });
+      assert.equal(overflowRes.isError, false);
+      assert.ok(overflowRes.text.length <= 2600);
+      const shownMatches = (overflowRes.text.match(/hit_\d+ = "OVERFLOW_CAP_MULTI"/g) ?? []).length;
+      assert.ok(
+        shownMatches >= 13,
+        `Expected overflow line compaction to pack >=13 matches in 2600 chars, got ${shownMatches}`,
+      );
+    } finally {
+      if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
+      else process.env.AGY_FAST_SPILL = prevSpill;
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("createSymbolClassifier C preprocessor lines", () => {
@@ -4005,4 +4068,5 @@ describe("createSymbolClassifier C preprocessor lines", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
 });

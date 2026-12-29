@@ -19778,6 +19778,21 @@ async function runGitQuery(query, searchRoot, budget) {
   return out || "(empty output)";
 }
 var MAX_SEARCH_LINE_CHARS = 240;
+var OVERFLOW_LINE_MAX_CHARS = 160;
+var OVERFLOW_PRESERVE_HEADER_RE = /^(?:## Query |diff --git |index [0-9a-f]|--- |\+\+\+ |@@ |\.\.\. \[)/;
+function compactOverflowTextSection(text, maxLineChars = OVERFLOW_LINE_MAX_CHARS) {
+  const cap = Math.max(24, Math.trunc(maxLineChars));
+  const lines = text.split("\n");
+  let changed = false;
+  const out = lines.map((line) => {
+    if (line.length <= cap || OVERFLOW_PRESERVE_HEADER_RE.test(line)) {
+      return line;
+    }
+    changed = true;
+    return `${sliceSafeChars(line, cap - 3)}...`;
+  });
+  return changed ? out.join("\n") : text;
+}
 function isHighSurrogate(code) {
   return code >= 55296 && code <= 56319;
 }
@@ -19892,7 +19907,8 @@ function formatBudgetedContentSection(params) {
     maxResultsTruncated,
     contextLines,
     charBudget,
-    byteBudget
+    byteBudget,
+    maxLineChars = MAX_SEARCH_LINE_CHARS
   } = params;
   const headerCost = measureCost(header);
   if (charBudget <= headerCost.chars + 40 || byteBudget <= headerCost.bytes + 40) {
@@ -19906,7 +19922,7 @@ function formatBudgetedContentSection(params) {
     let firstMatchLine;
     for (const l of fm.lines) {
       const sep = l.isMatch ? ":" : "-";
-      const formatted = `  ${l.lineNumber}${sep} ${formatLineSnippet(l)}`;
+      const formatted = `  ${l.lineNumber}${sep} ${formatLineSnippet(l, maxLineChars)}`;
       const entry = {
         lineNumber: l.lineNumber,
         isMatch: l.isMatch,
@@ -20825,7 +20841,7 @@ async function runBatchSearch(input, options = {}) {
           return ex.customFit(charBudget, byteBudget) ?? ex.text;
         }
         if (!ex.contentResult) {
-          return ex.text;
+          return compactOverflowTextSection(ex.text, OVERFLOW_LINE_MAX_CHARS);
         }
         const permNote = ex.contentResult.permissionDenied ? PERMISSION_DENIED_WARNING : "";
         const permNoteBytes = permNote ? Buffer.byteLength(permNote, "utf8") : 0;
@@ -20839,7 +20855,8 @@ async function runBatchSearch(input, options = {}) {
           maxResultsTruncated: ex.contentResult.truncated,
           contextLines: ex.contentResult.contextLines,
           charBudget: reservePerm ? charBudget - permNote.length : charBudget,
-          byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget
+          byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget,
+          maxLineChars: OVERFLOW_LINE_MAX_CHARS
         });
         if (budgeted !== null) return reservePerm ? `${budgeted}${permNote}` : budgeted;
         if (ex.contentResult.contextLines > 0) {
