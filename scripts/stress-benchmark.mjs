@@ -30,7 +30,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -105,6 +105,7 @@ class McpTestClient {
     this.framing = options.framing ?? "ndjson"; // "ndjson" | "content-length"
     this.env = options.env ?? process.env;
     this.nodeArgs = options.nodeArgs ?? [];
+    this.enableIpc = Boolean(options.enableIpc);
     this.nextId = 1;
     this.pending = new Map();
     this.stderrBuf = "";
@@ -117,7 +118,7 @@ class McpTestClient {
     delete spawnEnv.AGY_FAST_TOOLS;
     this.child = spawn(process.execPath, [...this.nodeArgs, MCP_SERVER], {
       env: spawnEnv,
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: this.enableIpc ? ["pipe", "pipe", "pipe", "ipc"] : ["pipe", "pipe", "pipe"],
     });
     this.child.stderr.on("data", (chunk) => {
       this.stderrBuf += chunk.toString("utf8");
@@ -243,6 +244,42 @@ class McpTestClient {
     return this.child?.pid ?? null;
   }
 
+  sampleMemory() {
+    const child = this.child;
+    if (!child || !child.connected) return Promise.resolve(null);
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        child.off("message", onMsg);
+        child.off("exit", onExit);
+        child.off("disconnect", onDisconnect);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error("Memory probe IPC timeout"));
+      }, 5_000);
+      timer.unref();
+      const onMsg = (msg) => {
+        if (!msg || msg.type !== "sample" || msg.id !== id) return;
+        cleanup();
+        resolve(msg);
+      };
+      const onExit = (code, sig) => {
+        cleanup();
+        reject(new Error(`Memory probe child exited early (code=${code}, sig=${sig})`));
+      };
+      const onDisconnect = () => {
+        cleanup();
+        reject(new Error("Memory probe IPC disconnected before reply"));
+      };
+      child.on("message", onMsg);
+      child.once("exit", onExit);
+      child.once("disconnect", onDisconnect);
+      child.send({ type: "sample", id });
+    });
+  }
+
   async close() {
     if (!this.child) return;
     const child = this.child;
@@ -254,6 +291,7 @@ class McpTestClient {
       }, 3000);
       timer.unref();
       child.once("exit", () => { clearTimeout(timer); resolve(); });
+      try { if (child.connected) child.disconnect(); } catch {}
       try { child.stdin.end(); } catch {}
     });
   }
@@ -1078,16 +1116,45 @@ async function runScenario7EdgePaths(client, workDir) {
 // ---------------------------------------------------------------------------
 
 async function runScenario8SoakTest(monoDir, workDir) {
-  // Enforce a strict 128 MB V8 old-space cap so any real memory leak triggers OOM or monotonic growth
+  // Node v24 commits V8 arenas lazily mid-soak, making Linux RSS jump +40–70 MB
+  // even when live objects are flat; sample post-GC heap+external over IPC instead.
+  const probePath = path.join(workDir, "s8-mem-probe.mjs");
+  await fs.writeFile(
+    probePath,
+    [
+      'process.on("message", (msg) => {',
+      '  if (!msg || msg.type !== "sample") return;',
+      '  if (typeof globalThis.gc === "function") globalThis.gc();',
+      "  const m = process.memoryUsage();",
+      "  process.send?.({",
+      '    type: "sample",',
+      "    id: msg.id,",
+      "    rssMb: +(m.rss / 1048576).toFixed(1),",
+      "    heapUsedMb: +(m.heapUsed / 1048576).toFixed(1),",
+      "    heapTotalMb: +(m.heapTotal / 1048576).toFixed(1),",
+      "    externalMb: +(m.external / 1048576).toFixed(1),",
+      "  });",
+      "});",
+    ].join("\n"),
+    "utf8",
+  );
   const client = new McpTestClient({
     framing: "ndjson",
-    nodeArgs: ["--max-old-space-size=128"],
+    enableIpc: true,
+    nodeArgs: [
+      "--max-old-space-size=128",
+      "--expose-gc",
+      "--import",
+      pathToFileURL(probePath).href,
+    ],
   });
   await client.start();
   const rssStart = getProcessRssMb(client.getPid());
   const waveP95s = [];
   const waveRss = [];
   const totalWaves = 10;
+  let warmSample = null;
+  let endSample = null;
 
   for (let wave = 0; wave < totalWaves; wave++) {
     const waveTimes = [];
@@ -1132,20 +1199,38 @@ async function runScenario8SoakTest(monoDir, workDir) {
     waveP95s.push(percentile(waveTimes, 95));
     const rss = getProcessRssMb(client.getPid());
     if (rss !== null) waveRss.push(rss);
+    if (wave === 2) {
+      warmSample = await client.sampleMemory();
+    } else if (wave === totalWaves - 1) {
+      endSample = await client.sampleMemory();
+    }
   }
 
-  const rssEnd = getProcessRssMb(client.getPid());
+  const rssEnd = getProcessRssMb(client.getPid()) ?? endSample?.rssMb ?? null;
   assert.equal(client.stderrBuf.trim(), "", "Soak test produced stderr noise");
   await client.close();
 
   const rssWarm = waveRss.length >= 7 ? waveRss[6] : null;
   const steadyDeltaMb = rssWarm !== null && rssEnd !== null ? +(rssEnd - rssWarm).toFixed(1) : null;
-  if (steadyDeltaMb !== null) {
-    assert.ok(
-      steadyDeltaMb < 40,
-      `Potential memory leak in 400-req soak: post-warmup RSS grew ${steadyDeltaMb}MB (wave7=${rssWarm}MB -> wave10=${rssEnd}MB)`,
-    );
-  }
+  const liveWarmWave3Mb = warmSample
+    ? +(warmSample.heapUsedMb + warmSample.externalMb).toFixed(1)
+    : null;
+  const liveEndMb = endSample
+    ? +(endSample.heapUsedMb + endSample.externalMb).toFixed(1)
+    : null;
+  const liveDeltaMb =
+    liveWarmWave3Mb !== null && liveEndMb !== null
+      ? +(liveEndMb - liveWarmWave3Mb).toFixed(1)
+      : null;
+
+  assert.ok(
+    liveDeltaMb !== null,
+    "Scenario 8 IPC memory probe did not return wave3/wave10 samples",
+  );
+  assert.ok(
+    liveDeltaMb < 15,
+    `Potential live memory leak in 400-req soak: post-GC heap+external grew ${liveDeltaMb}MB (wave3=${liveWarmWave3Mb}MB -> wave10=${liveEndMb}MB)`,
+  );
   if (rssEnd !== null) {
     assert.ok(rssEnd < 320, `Unexpectedly high RSS under 128MB heap cap: ${rssEnd}MB`);
   }
@@ -1158,6 +1243,9 @@ async function runScenario8SoakTest(monoDir, workDir) {
     rssWarmWave7Mb: rssWarm,
     rssEndMb: rssEnd,
     steadyDeltaMb,
+    liveWarmWave3Mb,
+    liveEndMb,
+    liveDeltaMb,
   };
 }
 
@@ -1487,7 +1575,7 @@ async function main() {
       console.log(`| S5: SessionStart 15x on dirty monorepo | P50=${s5.latencyMs.p50}ms, P95=${s5.latencyMs.p95}ms, Max=${s5.latencyMs.max}ms (${s5.snapshotChars} chars / ${s5.snapshotBytes}B) | PASS |`);
       console.log(`| S6: MCP stdio 40x concurrent (both framings) | ndjson=${s6.ndjson.concurrent40WallMs}ms (RSS ${s6.ndjson.rssBeforeMb}->${s6.ndjson.rssAfterMb}MB); content-length=${s6["content-length"].concurrent40WallMs}ms (RSS ${s6["content-length"].rssBeforeMb}->${s6["content-length"].rssAfterMb}MB) | PASS |`);
       console.log(`| S7: Edge paths (12-deep, CJK, spaces, symlink) | search=${s7.searchMs}ms, outline=${s7.outlineMs}ms, edit=${s7.editMs}ms, symlinkDedup=${s7.symlinkDedupVerified} | PASS |`);
-      console.log(`| S8: 400-req soak (128MB heap cap) | wave P95s=[${s8.waveP95Ms.join(", ")}]ms; RSS ${s8.rssStartMb}->w7:${s8.rssWarmWave7Mb}->w10:${s8.rssEndMb}MB (steady delta ${s8.steadyDeltaMb}MB) | PASS |`);
+      console.log(`| S8: 400-req soak (128MB heap cap) | wave P95s=[${s8.waveP95Ms.join(", ")}]ms; live w3:${s8.liveWarmWave3Mb}->w10:${s8.liveEndMb}MB (delta ${s8.liveDeltaMb}MB); RSS ${s8.rssStartMb}->w7:${s8.rssWarmWave7Mb}->w10:${s8.rssEndMb}MB | PASS |`);
       console.log(`| S9: Phase-2 disk rollback + 10k-line edit | 10k-line 3-hunk=${s9.edit10kLineMs}ms; overlapRejected=${s9.overlapRejected}; phase2DiskRollback=${s9.phase2DiskRollbackVerified} | PASS |`);
       console.log(`| S10: Read-only git red-team (20 attacks) | blocked=${s10.blocked}/${s10.hostilePayloadsTested} in ${s10.wallMs}ms, zeroSideEffects=${s10.zeroSideEffects} | PASS |`);
       console.log(`| S11: All 14 file formats + 4-byte emoji truncation | 14 formats=${s11.allOutlineMs}ms (${s11.allOutlineBytes}B); 5 tight emoji budgets 0 lone surrogates | PASS |`);
