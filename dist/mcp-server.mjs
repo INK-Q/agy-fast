@@ -17347,7 +17347,17 @@ function extractMarkdownSymbols(lines) {
     }
     const m = /^(#{1,6})\s+(.+?)\s*#*$/.exec(line);
     if (m) {
-      headings.push({ level: m[1].length, text: m[2].trim(), line: i + 1 });
+      let text = line.slice(m[1].length).trim();
+      let end = text.length;
+      while (end > 0 && text[end - 1] === "#") end--;
+      if (end < text.length) {
+        if (end === 0) {
+          text = "";
+        } else if (text[end - 1] === " " || text[end - 1] === "	") {
+          text = text.slice(0, end).trimEnd();
+        }
+      }
+      headings.push({ level: m[1].length, text, line: i + 1 });
     }
   }
   return headings.map((h, idx) => {
