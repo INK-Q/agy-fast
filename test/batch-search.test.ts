@@ -552,6 +552,36 @@ describe("batch_search", () => {
       "-p",
       "HEAD",
     ]);
+    assert.deepEqual(validateReadonlyGitArgs("worktree list --porcelain"), [
+      "--no-pager",
+      "worktree",
+      "list",
+      "--porcelain",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("merge-base --is-ancestor HEAD~1 HEAD"), [
+      "--no-pager",
+      "merge-base",
+      "--is-ancestor",
+      "HEAD~1",
+      "HEAD",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("stash list -n 5 --oneline"), [
+      "--no-pager",
+      "stash",
+      "list",
+      "-n",
+      "5",
+      "--oneline",
+    ]);
+    assert.deepEqual(validateReadonlyGitArgs("stash show --stat --unified=3 --color=never stash@{0}"), [
+      "--no-pager",
+      "stash",
+      "show",
+      "--stat",
+      "--unified=3",
+      "--color=never",
+      "stash@{0}",
+    ]);
   });
 
   it("rejects mutating git subcommands, bypass flags, and combined short flags", () => {
@@ -573,6 +603,28 @@ describe("batch_search", () => {
       "branch --column new-branch",
       "branch --abbrev new-branch",
       "branch --color -D --column target",
+      "worktree",
+      "worktree add /tmp/wt",
+      "worktree remove /tmp/wt",
+      "worktree prune",
+      "worktree list /tmp/extra",
+      "worktree list --expire=now",
+      "merge-base --stdin HEAD",
+      "merge-base --unknown HEAD",
+      "stash",
+      "stash push -m x",
+      "stash pop",
+      "stash apply",
+      "stash drop",
+      "stash clear",
+      "stash show --ext-diff",
+      "stash show --textconv",
+      "stash show --output=/tmp/x",
+      "stash show --unified=abc",
+      "stash show --color=bogus",
+      "stash list --stdin",
+      "stash list --std",
+      "stash list --out=/tmp/x",
       "branch --column -D target",
       "branch --abbrev -D target",
       "branch --list --color -D target",
@@ -3954,6 +4006,56 @@ describe("batch_search", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("executes read-only git worktree list, merge-base (--is-ancestor true/false), and stash list/show cleanly", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-git-wt-stash-"));
+    try {
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      };
+      const runGit = (args: string[]) =>
+        execFileSync("git", args, { cwd: dir, env: gitEnv, encoding: "utf8" });
+
+      runGit(["init", "-q"]);
+      await fs.writeFile(path.join(dir, "app.ts"), "export const v = 1;\n", "utf8");
+      runGit(["add", "app.ts"]);
+      runGit(["commit", "-q", "-m", "initial"]);
+      const c1 = runGit(["rev-parse", "HEAD"]).trim();
+
+      await fs.writeFile(path.join(dir, "app.ts"), "export const v = 2;\n", "utf8");
+      runGit(["commit", "-q", "-am", "second"]);
+      const c2 = runGit(["rev-parse", "HEAD"]).trim();
+
+      await fs.writeFile(path.join(dir, "app.ts"), "export const v = 3;\n", "utf8");
+      runGit(["stash", "push", "-q", "-m", "wip-check"]);
+
+      const res = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "git", pattern: "worktree list --porcelain" },
+          { type: "git", pattern: `merge-base ${c1} ${c2}` },
+          { type: "git", pattern: `merge-base --is-ancestor ${c1} ${c2}` },
+          { type: "git", pattern: `merge-base --is-ancestor ${c2} ${c1}` },
+          { type: "git", pattern: "stash list -n 5" },
+          { type: "git", pattern: "stash show --stat stash@{0}" },
+        ],
+      });
+      assert.equal(res.isError, false);
+      assert.match(res.text, /worktree /);
+      assert.ok(res.text.includes(c1));
+      assert.ok(res.text.includes("ancestor (exit 0)"));
+      assert.ok(res.text.includes("not an ancestor (exit 1)"));
+      assert.ok(res.text.includes("wip-check"));
+      assert.ok(res.text.includes("app.ts"));
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
 });
 
 describe("createSymbolClassifier C preprocessor lines", () => {

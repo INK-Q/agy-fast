@@ -17879,7 +17879,10 @@ var READONLY_GIT_SUBCOMMANDS = /* @__PURE__ */ new Set([
   "remote",
   "grep",
   "rev-list",
-  "cat-file"
+  "cat-file",
+  "worktree",
+  "merge-base",
+  "stash"
 ]);
 var FORBIDDEN_GIT_GLOBAL_FLAGS = /* @__PURE__ */ new Set([
   "-c",
@@ -18011,6 +18014,42 @@ var ALLOWED_CAT_FILE_LONG_FLAGS = /* @__PURE__ */ new Set([
   "--mailmap",
   "--no-mailmap"
 ]);
+var ALLOWED_WORKTREE_LIST_FLAGS = /* @__PURE__ */ new Set([
+  "--porcelain",
+  "-v",
+  "--verbose",
+  "-z"
+]);
+var ALLOWED_MERGE_BASE_FLAGS = /* @__PURE__ */ new Set([
+  "-a",
+  "--all",
+  "--octopus",
+  "--is-ancestor",
+  "--fork-point",
+  "--independent"
+]);
+var ALLOWED_STASH_SHOW_FLAGS = /* @__PURE__ */ new Set([
+  "-p",
+  "--patch",
+  "--stat",
+  "--numstat",
+  "--shortstat",
+  "--summary",
+  "--name-only",
+  "--name-status",
+  "--no-color",
+  "--color",
+  "-u",
+  "--include-untracked",
+  "--only-untracked",
+  "-w",
+  "--ignore-all-space",
+  "-b",
+  "--ignore-space-change",
+  "--no-patch",
+  "-s"
+]);
+var ALLOWED_STASH_SHOW_COLOR_VALUES = /* @__PURE__ */ new Set(["always", "never", "auto"]);
 function tokenizeArgs(input) {
   const tokens = [];
   let current = "";
@@ -18331,6 +18370,62 @@ function validateReadonlyGitArgs(pattern) {
       if (arg.startsWith("-")) {
         if (!ALLOWED_CAT_FILE_SHORT_FLAGS.has(arg) && !ALLOWED_CAT_FILE_LONG_FLAGS.has(arg)) {
           throw new Error(`Flag '${arg}' is not allowed in read-only git cat-file query`);
+        }
+      }
+    }
+  } else if (subcmd === "worktree") {
+    const wtSub = rest[0];
+    if (wtSub !== "list") {
+      throw new Error(
+        wtSub ? `Mutating git worktree subcommand '${wtSub}' is not allowed (only 'worktree list' is permitted)` : "Bare 'git worktree' is not allowed (use 'worktree list')"
+      );
+    }
+    for (const arg of rest.slice(1)) {
+      if (!ALLOWED_WORKTREE_LIST_FLAGS.has(arg)) {
+        throw new Error(
+          `Flag or argument '${arg}' is not allowed in read-only git worktree list query`
+        );
+      }
+    }
+  } else if (subcmd === "merge-base") {
+    for (const arg of rest) {
+      if (arg === "--") break;
+      if (arg.startsWith("-")) {
+        if (!ALLOWED_MERGE_BASE_FLAGS.has(arg)) {
+          throw new Error(`Flag '${arg}' is not allowed in read-only git merge-base query`);
+        }
+      }
+    }
+  } else if (subcmd === "stash") {
+    const stashSub = rest[0];
+    if (stashSub !== "list" && stashSub !== "show") {
+      throw new Error(
+        stashSub ? `Mutating git stash subcommand '${stashSub}' is not allowed (only 'stash list' and 'stash show' are permitted)` : "Bare 'git stash' is not allowed (use 'stash list' or 'stash show')"
+      );
+    }
+    const stashArgs = rest.slice(1);
+    if (stashSub === "list") {
+      for (const arg of stashArgs) {
+        if (arg === "--") break;
+        if (arg.startsWith("--")) {
+          const eqIdx = arg.indexOf("=");
+          const flagName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
+          if (flagName.startsWith("--std") || flagName.startsWith("--out")) {
+            throw new Error(`Flag '${arg}' is not allowed in read-only git stash list query`);
+          }
+        }
+      }
+    } else {
+      for (const arg of stashArgs) {
+        if (arg === "--") break;
+        if (arg.startsWith("-")) {
+          const eqIdx = arg.indexOf("=");
+          const flagName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
+          const flagVal = eqIdx !== -1 ? arg.slice(eqIdx + 1) : "";
+          const ok = ALLOWED_STASH_SHOW_FLAGS.has(arg) || eqIdx !== -1 && flagName === "--color" && ALLOWED_STASH_SHOW_COLOR_VALUES.has(flagVal) || eqIdx !== -1 && flagName === "--unified" && /^\d+$/.test(flagVal) || /^-U\d+$/.test(arg);
+          if (!ok) {
+            throw new Error(`Flag '${arg}' is not allowed in read-only git stash show query`);
+          }
         }
       }
     }
@@ -19767,14 +19862,28 @@ async function runGitQuery(query, searchRoot, budget) {
   if (res.timedOut) {
     throw new Error("git query timed out");
   }
+  const isMergeBaseAncestorCheck = (() => {
+    if (gitArgs[1] !== "merge-base") return false;
+    const sepIdx = gitArgs.indexOf("--");
+    const flagSlice = sepIdx === -1 ? gitArgs.slice(2) : gitArgs.slice(2, sepIdx);
+    return flagSlice.includes("--is-ancestor");
+  })();
   if (res.exitCode !== 0) {
-    if (gitArgs[1] === "grep" && res.exitCode === 1 && !res.stderr.trim() && !res.stdout.trim()) {
-      return "(no matches)";
+    if (res.exitCode === 1 && !res.stderr.trim() && !res.stdout.trim()) {
+      if (gitArgs[1] === "grep") {
+        return "(no matches)";
+      }
+      if (gitArgs[1] === "merge-base") {
+        return isMergeBaseAncestorCheck ? "not an ancestor (exit 1)" : "(no common ancestor)";
+      }
     }
     const msg = (res.stderr || res.stdout).trim();
     throw new Error(msg || `git exited with code ${res.exitCode}`);
   }
   const out = res.stdout.trimEnd();
+  if (!out && isMergeBaseAncestorCheck) {
+    return "ancestor (exit 0)";
+  }
   return out || "(empty output)";
 }
 var MAX_SEARCH_LINE_CHARS = 240;
