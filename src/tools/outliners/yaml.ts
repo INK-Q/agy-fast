@@ -33,7 +33,20 @@ export function extractMarkdownSymbols(lines: string[]): SymbolEntry[] {
     }
     const m = /^(#{1,6})\s+(.+?)\s*#*$/.exec(line);
     if (m) {
-      headings.push({ level: m[1]!.length, text: m[2]!.trim(), line: i + 1 });
+      // CommonMark: closing hashes must be preceded by a space or tab.
+      // Attached hashes, such as those in C# or F#, are part of the heading text.
+      let text = line.slice(m[1]!.length).trim();
+      let end = text.length;
+      while (end > 0 && text[end - 1] === "#") end--;
+      if (end < text.length) {
+        if (end === 0) {
+          // A heading consisting only of its markers (for example "# #") is empty.
+          text = "";
+        } else if (text[end - 1] === " " || text[end - 1] === "\t") {
+          text = text.slice(0, end).trimEnd();
+        }
+      }
+      headings.push({ level: m[1]!.length, text, line: i + 1 });
     }
   }
 
