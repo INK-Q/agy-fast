@@ -3830,6 +3830,33 @@ describe("read_slices", () => {
     }
   });
 
+  it("keeps skeleton sections within tight char and byte budgets", async () => {
+    const { packSkeletonToBudget } = await import("../src/tools/outliners/skeleton.js");
+    const header = "# " + "h".repeat(20);
+    const blocks = [
+      { text: "0 " + "x".repeat(80) + "\n  inner line\n}" },
+      { text: "1 " + "y".repeat(60) + "\n  inner line\n}" },
+    ];
+    for (const [charBudget, byteBudget] of [
+      [2, 32],
+      [10, 3],
+      [15, 49],
+      [30, 25],
+      [80, 60],
+    ] as const) {
+      const packed = packSkeletonToBudget(header, blocks, charBudget, byteBudget);
+      assert.equal(packed.truncated, true);
+      assert.ok(
+        packed.text.length <= charBudget,
+        `Exceeded ${charBudget} chars: ${packed.text.length}`,
+      );
+      assert.ok(
+        Buffer.byteLength(packed.text, "utf8") <= byteBudget,
+        `Exceeded ${byteBudget} bytes: ${Buffer.byteLength(packed.text, "utf8")}`,
+      );
+    }
+  });
+
   it("emits compact Issue #135 truncation summary footer across outline/skeleton/CJK batches within <= 8800 UTF-8 bytes", async () => {
     const truncDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-trunc-135-"));
     try {

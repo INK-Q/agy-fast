@@ -1245,6 +1245,11 @@ export function packSkeletonToBudget(
   charBudget: number,
   byteBudget: number,
 ): { text: string; truncated: boolean } {
+  const headerChars = header.length;
+  const headerBytes = Buffer.byteLength(header, "utf8");
+  if (headerChars > charBudget || headerBytes > byteBudget) {
+    return { text: "", truncated: true };
+  }
   const fullText =
     blocks.length > 0
       ? `${header}\n${blocks.map((b) => b.text).join("\n\n")}`
@@ -1260,7 +1265,6 @@ export function packSkeletonToBudget(
   let usedChars = header.length;
   let usedBytes = Buffer.byteLength(header, "utf8");
   let outerFooter = "";
-  let emittedPartial = false;
 
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i]!;
@@ -1316,7 +1320,6 @@ export function packSkeletonToBudget(
       usedChars += sep + chosenPartial.length;
       usedBytes += sep + Buffer.byteLength(chosenPartial, "utf8");
       outerFooter = chosenFooter;
-      emittedPartial = true;
     } else if (picked.length > 0) {
       const totalOmitted = blocks.length - i;
       const recomputed = pickSkeletonOuterFooter(
@@ -1332,17 +1335,20 @@ export function packSkeletonToBudget(
   }
 
   if (picked.length > 0) {
+    const text = `${header}\n${picked.join("\n\n")}${outerFooter}`;
     return {
-      text: `${header}\n${picked.join("\n\n")}${outerFooter}`,
-      truncated:
-        emittedPartial || outerFooter.length > 0 || picked.length < blocks.length,
+      text:
+        text.length <= charBudget && Buffer.byteLength(text, "utf8") <= byteBudget
+          ? text
+          : header,
+      truncated: true,
     };
   }
 
   const fallbackFooter = pickSkeletonOuterFooter(
     blocks.length,
-    charBudget - header.length,
-    byteBudget - Buffer.byteLength(header, "utf8"),
+    charBudget - headerChars,
+    byteBudget - headerBytes,
   );
   return {
     text: fallbackFooter ? `${header}${fallbackFooter}` : header,
