@@ -1665,7 +1665,9 @@ async function runTextOrRegexWithNode(
 ): Promise<{ files: FileMatches[]; totalMatches: number; truncated: boolean; budgetExceeded?: boolean; permissionDenied?: boolean; permissionDeniedCount?: number }> {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
-  const flags = (query.caseSensitive === false ? "i" : "") + (query.multiline ? "gmsu" : "");
+  const flags =
+    (query.caseSensitive === false ? "i" : "") +
+    (query.multiline ? "gmsu" : query.type === "regex" ? "u" : "");
 
   let regex: RegExp;
   if (query.type === "regex") {
@@ -1813,7 +1815,7 @@ async function runTextOrRegexWithNode(
     try {
       wholeFileRegex = new RegExp(
         regex.source,
-        `${query.caseSensitive === false ? "i" : ""}m`,
+        `${regex.flags}m`,
       );
     } catch {
       wholeFileRegex = null;

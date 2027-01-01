@@ -62,7 +62,7 @@ describe("batch_search", () => {
   }
 
   for (const forceNodeFallback of [false, true]) {
-    it(`supports multiline content, file lists and counts (forceNodeFallback=${forceNodeFallback})`, async () => {
+    it(`supports multiline content, file lists, counts and single-line Unicode regexes (forceNodeFallback=${forceNodeFallback})`, async () => {
       const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-multiline-"));
       try {
         await fs.writeFile(path.join(cwd, "a.ts"), "before\r\nstart one\r\nend\r\nafter\r\n");
@@ -83,6 +83,7 @@ describe("batch_search", () => {
             { ...search, path: "a.ts", multiline: true, outputMode: "count", pattern: "^$" },
             { ...search, path: "a.ts", multiline: true, outputMode: "count", pattern: "one|$" },
             { ...search, path: "emoji.ts", multiline: true, outputMode: "count", pattern: "A.B" },
+            { ...search, path: "emoji.ts", multiline: false, pattern: "A.B" },
           ],
         }, { forceNodeFallback });
         const sections = text.split("\n\n");
@@ -98,6 +99,7 @@ describe("batch_search", () => {
         assert.match(sections[7]!, /\(no matches\)/);
         assert.match(sections[8]!, /a\.ts: 4 matches/);
         assert.match(sections[9]!, /emoji\.ts: 1 matches/);
+        assert.match(sections[10]!, /\nemoji\.ts\n/);
       } finally {
         await fs.rm(cwd, { recursive: true, force: true });
       }
