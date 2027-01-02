@@ -19139,7 +19139,7 @@ function multilineMatchLines(content, regex, limit) {
 async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
-  const flags = (query.caseSensitive === false ? "i" : "") + (query.multiline ? "gmsu" : "");
+  const flags = (query.caseSensitive === false ? "i" : "") + (query.multiline ? "gmsu" : query.type === "regex" ? "u" : "");
   let regex;
   if (query.type === "regex") {
     try {
@@ -19255,7 +19255,7 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     try {
       wholeFileRegex = new RegExp(
         regex.source,
-        `${query.caseSensitive === false ? "i" : ""}m`
+        `${regex.flags}m`
       );
     } catch {
       wholeFileRegex = null;
